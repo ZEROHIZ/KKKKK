@@ -1,0 +1,765 @@
+<!DOCTYPE html>
+<!--
+  Agent Autoloop 本地 Web 控制台主页结构。
+  核心职责：
+  1. 提供 6 大中文功能页签视图：总览与派活、Bot 卡片工坊、无限画布团队、定时与事件中心、飞书与授权记忆、中台与日志。
+  2. 提供 Bot 卡片编辑弹窗、可视化定时任务弹窗、事件规则与来源/密钥配置弹窗以及轮次溯源弹窗。
+  3. 零外部前端依赖，直接通过 ES Module 加载 /app.js 与 /canvas.js。
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent Autoloop 控制台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="hubDot" class="dot"></span>
+      <span>Agent Autoloop 控制台</span>
+      <span id="hubAddr" class="badge">连接中...</span>
+    </div>
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab">总览与派活</button>
+      <button class="tab" data-tab="bots" role="tab">Bot 卡片工坊</button>
+      <button class="tab" data-tab="canvas" role="tab">无限画布团队</button>
+      <button class="tab" data-tab="events" role="tab">定时与事件中心</button>
+      <button class="tab" data-tab="feishu" role="tab">飞书与授权记忆</button>
+      <button class="tab" data-tab="logs" role="tab">中台与日志</button>
+    </div>
+    <div class="actions">
+      <button id="btnStartHub" class="primary hidden">一键启动中台</button>
+      <button id="btnTry" class="accent">试跑 (Try)</button>
+      <button id="btnRefresh">刷新</button>
+    </div>
+  </header>
+
+  <main id="mainContainer">
+    <div id="offlineBanner" class="banner hidden">
+      <div>
+        <strong>中台当前未启动</strong>
+        <div id="offlineMsg" class="row-sub">点击右侧按钮即可直接拉起后台中台，无需打开终端。</div>
+      </div>
+      <button id="btnBannerStart" class="primary">立即启动中台</button>
+    </div>
+
+    <!-- 1. 总览与派活 -->
+    <section id="view-overview">
+      <div class="section">
+        <div class="section-title">
+          <span>快速派活（无需打开终端）</span>
+          <div class="mode-switch">
+            <button type="button" class="mode-btn active" data-dispatch-mode="bot">指派 Bot 卡片</button>
+            <button type="button" class="mode-btn" data-dispatch-mode="canvas-team">交给画布团队主节点</button>
+          </div>
+        </div>
+
+        <div id="dispatchBotHint" class="help-box hidden"></div>
+
+        <div id="dispatchTeamHint" class="help-box hidden">
+          将任务下发给所选<strong>画布团队主节点（Leader）</strong>，由它按画布拓扑拆解并派发给下游子 Bot 与协作群组并行执行，最后自动汇总汇报。
+          <span id="canvasTeamNotReadyHint" class="c-yellow hidden">
+            （当前画布还没有主节点，请先前往
+            <button type="button" id="btnGoCanvasFromHint" class="small" style="margin-left:4px;">无限画布团队</button>
+            拖入并连接 Bot）
+          </span>
+        </div>
+
+        <div class="form-grid">
+          <div id="dispatchBotField" class="field">
+            <label>选择 Bot 卡片（名称 · CLI · 模型 · 默认目录）</label>
+            <select id="dispatchBot"></select>
+          </div>
+          <div id="dispatchLeaderField" class="field hidden">
+            <label>选择画布团队主节点（Leader）</label>
+            <select id="dispatchLeader"></select>
+          </div>
+          <div class="field">
+            <label>工作目录（已自动带出 Bot 默认目录，本次可临时覆盖）</label>
+            <input id="dispatchCwd" type="text" placeholder="例如 D:\daima\my-project" />
+          </div>
+          <div class="field">
+            <label>任务标题（简短概括）</label>
+            <input id="dispatchTitle" type="text" placeholder="例如 修复登录页按钮样式" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>任务说明</label>
+          <textarea id="dispatchTask" rows="3" placeholder="在这里写清楚你想让 Bot 或团队做什么、验收标准是什么..."></textarea>
+        </div>
+
+        <div class="actions" style="justify-content:flex-end;">
+          <button id="btnDispatch" class="primary">立即派发任务</button>
+        </div>
+      </div>
+
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">等你拍板</div>
+          <div id="statCards" class="stat-val c-yellow">0</div>
+          <div class="stat-sub">待处理卡片</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">正在运行</div>
+          <div id="statRunning" class="stat-val c-accent">0</div>
+          <div id="statQueued" class="stat-sub">排队 0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">今天完成</div>
+          <div id="statDone" class="stat-val c-green">0</div>
+          <div id="statSpendToday" class="stat-sub">今日 0 轮</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">最近 7 天</div>
+          <div id="statWeekRounds" class="stat-val">0</div>
+          <div id="statSpendWeek" class="stat-sub">Token / 费用</div>
+        </div>
+      </div>
+
+      <div id="cardsSection" class="section hidden">
+        <div class="section-title">
+          <span>等你决定 / 留意</span>
+          <span id="cardsCount" class="badge yellow">0</span>
+        </div>
+        <div id="cardsList"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="section">
+          <div class="section-title">
+            <span>在线 Agent 与通道</span>
+            <span id="onlineCount" class="badge">0</span>
+          </div>
+          <div id="presenceList"></div>
+        </div>
+        <div class="section">
+          <div class="section-title">
+            <span>快捷规则控制</span>
+            <span id="rulesCount" class="badge">0</span>
+          </div>
+          <div id="linesList"></div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">
+          <span>进行中与最近轮次</span>
+          <span id="runsCount" class="badge">0</span>
+        </div>
+        <div id="runsList"></div>
+      </div>
+
+      <div id="recentCardsSection" class="section hidden">
+        <div class="section-title"><span>最近的卡片记录</span></div>
+        <div id="recentCardsList"></div>
+      </div>
+    </section>
+
+    <!-- 2. Bot 卡片工坊 -->
+    <section id="view-bots" class="hidden">
+      <div class="section">
+        <div class="section-title">
+          <span>Bot 卡片工坊（多 CLI 引擎 · 专属目录与角色职责）</span>
+          <div class="actions">
+            <button id="btnScanClis" class="small">扫描本机 CLI</button>
+            <button id="btnProbeAgy" class="small accent">探测 Antigravity 模型</button>
+            <button id="btnNewBot" class="primary small">+ 新建 Bot 卡片</button>
+          </div>
+        </div>
+
+        <div id="dshWrapperBanner" class="dsh-banner hidden">
+          <div>
+            <strong>检测到本机已安装 DSH Desktop，但尚未生成 CLI 包装脚本</strong>
+            <div id="dshWrapperMsg" class="row-sub">一键生成 <code>.autoloop\bin\dsh.ps1</code> 后即可直接在 Bot 卡片中调用 DSH Desktop 无头引擎。</div>
+          </div>
+          <button id="btnSetupDshWrapper" class="primary">一键配置 DSH Desktop CLI</button>
+        </div>
+
+        <div class="cli-strip">
+          <span class="cli-strip-label">本机已发现 CLI：</span>
+          <div id="cliBadges" class="cli-badges">
+            <span class="badge">扫描中...</span>
+          </div>
+        </div>
+
+        <div id="probeStatus" class="row-sub" style="margin-bottom:14px;">
+          提示：点击「探测 Antigravity 模型」可自动拉取账号可用模型与思考深度列表。
+        </div>
+
+        <div id="botGrid" class="bot-grid"></div>
+      </div>
+
+      <div class="section">
+        <div class="section-title"><span>全局并发设置（worker.capacity）</span></div>
+        <div class="actions">
+          <div class="field" style="width:160px; margin-bottom:0;">
+            <input id="workerCapacity" type="number" min="1" max="20" value="2" />
+          </div>
+          <button id="btnSaveCapacity" class="primary">保存并发数</button>
+          <button id="btnRestartForCap" class="small">重启中台使其生效</button>
+          <span class="row-sub">限制本机同时最多运行几个 Agent 任务（默认 2，多 Bot 画布并行建议设 3~6）</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 无限画布团队 -->
+    <section id="view-canvas" class="hidden">
+      <div id="canvasHost" class="canvas-host"></div>
+    </section>
+
+    <!-- 4. 定时与事件中心 -->
+    <section id="view-events" class="hidden">
+      <!-- Section A: 定时任务（Cron） -->
+      <div class="section">
+        <div class="section-title">
+          <span>定时任务（Cron）</span>
+          <div class="actions">
+            <button id="btnNewCron" class="primary small">+ 新建定时任务</button>
+            <button id="btnPresetMorning" class="small">+ 每日早报模板</button>
+            <button id="btnPresetWatch" class="small">+ 定时巡检模板</button>
+          </div>
+        </div>
+        <div id="cronRulesList"></div>
+      </div>
+
+      <!-- Section B: 事件来源与 Webhook（Sources） -->
+      <div class="section">
+        <div class="section-title">
+          <span>事件来源与 Webhook（Sources）</span>
+          <div class="actions">
+            <button id="btnRefreshEventsMeta" class="small">刷新来源</button>
+            <button id="btnNewSource" class="primary small">+ 新增事件来源</button>
+          </div>
+        </div>
+        <div class="help-box">
+          外部系统可通过本地 Webhook 地址 <code>http://127.0.0.1:3350/v1/in/&lt;sourceId&gt;</code> 推送事件。密钥安全写入 <code>secrets.env</code>，界面永不回显明文。
+        </div>
+        <div id="sourcesList"></div>
+      </div>
+
+      <!-- Section C: 事件触发规则 -->
+      <div class="section">
+        <div class="section-title">
+          <span>事件触发规则</span>
+          <div class="actions">
+            <button id="btnNewRule" class="primary small">+ 新建事件规则</button>
+          </div>
+        </div>
+        <div id="eventRulesList"></div>
+      </div>
+
+      <!-- Section D: 手动模拟发送事件 -->
+      <div class="section">
+        <div class="section-title">
+          <span>手动模拟发送事件（测试路由匹配）</span>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label>事件类型（type）</label>
+            <input id="emitType" type="text" placeholder="例如 manual.test 或 github.pr.opened" />
+          </div>
+          <div class="field">
+            <label>事项标识（subject）</label>
+            <input id="emitSubject" type="text" placeholder="例如 test-001" />
+          </div>
+          <div class="field">
+            <label>事件摘要（summary）</label>
+            <input id="emitSummary" type="text" placeholder="一句话描述事件内容" />
+          </div>
+          <div class="field">
+            <label>关联链接（link，可选）</label>
+            <input id="emitLink" type="text" placeholder="https://..." />
+          </div>
+        </div>
+        <div class="field">
+          <label>详细内容（detail，可选）</label>
+          <textarea id="emitDetail" rows="2" placeholder="传递给 Bot 的完整上下文内容..."></textarea>
+        </div>
+        <div class="actions" style="justify-content:space-between;">
+          <div id="emitResult" class="row-sub"></div>
+          <button id="btnEmitEvent" class="accent">发送模拟事件</button>
+        </div>
+      </div>
+
+      <!-- Section E: 可折叠高级 rules.json 源码编辑 -->
+      <div class="section">
+        <div class="section-title" style="margin-bottom:0;">
+          <span>高级 <code>rules.json</code> 源码编辑</span>
+          <div class="actions">
+            <button id="btnToggleRawJson" class="small">展开 / 收起源码</button>
+          </div>
+        </div>
+        <div id="rawJsonSection" class="hidden" style="margin-top:12px;">
+          <div class="help-box">
+            文件位置：<code id="rulesPath">...</code>。保存前会自动执行 <code>agent-autoloop check</code> 校验，格式有误不会覆盖原文件。
+          </div>
+          <textarea id="rulesEditor" class="code" spellcheck="false"></textarea>
+          <div class="actions" style="justify-content:flex-end; margin-top:10px;">
+            <button id="btnReloadRules" class="small">重新读取</button>
+            <button id="btnSaveRules" class="primary small">校验并保存</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. 飞书与授权记忆 -->
+    <section id="view-feishu" class="hidden">
+      <div class="section">
+        <div class="section-title">
+          <span>飞书通知与拍板接入向导（长连接，无需公网服务器）</span>
+          <div class="actions">
+            <span id="feishuBadge" class="badge">检测中...</span>
+            <button id="btnTestFeishu" class="accent small" disabled>发送飞书测试卡片</button>
+          </div>
+        </div>
+
+        <div id="feishuTestBox" class="feishu-test-box hidden">
+          <div class="feishu-test-head">
+            <strong id="feishuTestTitle">飞书双向连通测试</strong>
+            <span id="feishuTestBadge" class="badge accent">检测中</span>
+          </div>
+          <div id="feishuTestBody" class="row-sub" style="margin-top:6px;"></div>
+        </div>
+
+        <div class="wizard-step">
+          <h4>第 1 步：安装并登录飞书官方 CLI（lark-cli） <span id="larkCliBadge" class="badge">检测中</span></h4>
+          <div class="row-sub">中台通过飞书官方 <code>lark-cli</code> 建立长连接来收发卡片点击。如果未安装，在终端运行以下两条命令并扫码建应用：</div>
+          <div class="cmd-row">
+            <span>npm i -g @larksuite/cli</span>
+            <button class="small copy-btn" data-copy="npm i -g @larksuite/cli">复制</button>
+          </div>
+          <div class="cmd-row">
+            <span>lark-cli config init --new</span>
+            <button class="small copy-btn" data-copy="lark-cli config init --new">复制</button>
+          </div>
+        </div>
+
+        <div class="wizard-step">
+          <h4>第 2 步：在飞书开放平台勾选 2 个权限</h4>
+          <div class="row-sub">打开你新建应用的开发者后台，确认已启用：</div>
+          <ul class="row-sub" style="margin:6px 0 0 18px;">
+            <li><strong>应用能力 → 机器人</strong>：开启机器人能力</li>
+            <li><strong>事件与回调 → 回调订阅</strong>：订阅「卡片回传交互（card.action.trigger）」，订阅方式选「<strong>使用长连接接收回调</strong>」</li>
+          </ul>
+        </div>
+
+        <div class="wizard-step">
+          <h4>第 3 步：填写你的飞书 Open ID 并一键绑定</h4>
+          <div class="field" style="max-width:420px;">
+            <label>你的飞书 open_id（通常以 ou_ 开头，可在飞书开放平台或 lark-cli 输出查看）</label>
+            <input id="feishuOpenId" type="text" placeholder="ou_xxxxxxxxxxxxxxxx" />
+          </div>
+          <label class="check-row">
+            <input id="feishuSetDefault" type="checkbox" checked />
+            <span>设为默认通知通道（未单独指定通道的卡片全部发到飞书）</span>
+          </label>
+          <label class="check-row">
+            <input id="feishuAutoRestart" type="checkbox" checked />
+            <span>绑定后如果中台正在运行，自动重启中台使其立即生效</span>
+          </label>
+          <div class="actions" style="margin-top:12px;">
+            <button id="btnBindFeishu" class="primary">一键绑定飞书</button>
+            <button id="btnUnbindFeishu" class="danger hidden">解除飞书绑定</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 授权记忆与先问清单 -->
+      <div class="section">
+        <div class="section-title">
+          <span>授权记忆与先问清单（askFirst &amp; decisions.md）</span>
+          <button id="btnRefreshDecisions" class="small">刷新</button>
+        </div>
+
+        <div class="wizard-step">
+          <h4>1. 先问清单（askFirst — 高风险动作执行前必须弹卡片询问）</h4>
+          <div class="row-sub" style="margin-bottom:10px;">
+            勾选常用高风险项或自定义添加条目；保存后自动写入 <code>rules.json</code> 的 <code>askFirst</code> 字段。
+          </div>
+          <div id="askFirstPresets" class="ask-presets"></div>
+          <div id="askFirstTags" class="tag-list"></div>
+          <div class="actions" style="margin-top:10px;">
+            <input id="askFirstInput" type="text" placeholder="输入自定义先问动作，例如：修改生产数据库表结构" style="max-width:360px;" />
+            <button id="btnAddAskFirst" class="small">+ 添加条目</button>
+            <button id="btnSaveAskFirst" class="primary small">保存先问清单</button>
+          </div>
+        </div>
+
+        <div class="wizard-step" style="margin-bottom:0;">
+          <h4>2. 已记住的长期决策（decisions.md）</h4>
+          <div class="row-sub" style="margin-bottom:10px;">
+            在总览处理卡片时勾选「记住此选择」或在此手动添加，Bot 执行同类任务时会自动读取遵循，不再反复打扰。
+          </div>
+          <div class="form-grid" style="margin-bottom:8px;">
+            <div class="field" style="margin-bottom:0;">
+              <label>适用范围（如：全局 / 规则名 / 项目名）</label>
+              <input id="decisionScope" type="text" value="全局" placeholder="全局" />
+            </div>
+            <div class="field" style="margin-bottom:0; grid-column: span 2;">
+              <label>长期决策内容</label>
+              <input id="decisionText" type="text" placeholder="例如：单元测试全部通过后可直接提交到本地分支，无需再次询问" />
+            </div>
+          </div>
+          <div class="actions" style="justify-content:flex-end; margin-bottom:12px;">
+            <button id="btnAddDecision" class="primary small">+ 添加长期决策</button>
+          </div>
+          <div id="decisionsList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. 中台与日志 -->
+    <section id="view-logs" class="hidden">
+      <div class="section">
+        <div class="section-title">
+          <span>中台控制</span>
+          <div class="actions">
+            <button id="btnLogStart" class="primary small">启动中台</button>
+            <button id="btnLogRestart" class="accent small">重启中台</button>
+            <button id="btnLogStop" class="danger small">停止中台</button>
+          </div>
+        </div>
+        <div class="help-box" style="margin-bottom:0;">
+          <div>中台地址：<code id="cfgUrl">-</code></div>
+          <div>数据目录（AGENT_AUTOLOOP_HOME）：<code id="cfgHome">-</code></div>
+          <div>日志文件：<code id="logPath">-</code></div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">
+          <span>中台运行日志（最近 200 行）</span>
+          <div class="actions">
+            <label class="check-row" style="margin:0;">
+              <input id="logAutoRefresh" type="checkbox" checked />
+              <span>每 3 秒自动刷新</span>
+            </label>
+            <button id="btnRefreshLogs" class="small">立即刷新</button>
+          </div>
+        </div>
+        <pre id="logContent" class="log-box">加载中...</pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- 轮次详情弹窗 -->
+  <dialog id="whyDialog">
+    <div class="section-title">
+      <span id="whyTitle">轮次详情</span>
+      <button id="btnCloseWhy" class="small">关闭</button>
+    </div>
+    <pre id="whyBody" class="why-pre"></pre>
+  </dialog>
+
+  <!-- Bot 卡片表单弹窗 -->
+  <dialog id="botDialog">
+    <div class="section-title">
+      <span id="botDialogTitle">新建 Bot 卡片</span>
+      <button id="btnCloseBotDialog" class="small">关闭</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>Bot 标识（仅小写字母/数字/-，如 agy-coder）</label>
+        <input id="botId" type="text" placeholder="agy-coder" />
+      </div>
+      <div class="field">
+        <label>显示名称</label>
+        <input id="botName" type="text" placeholder="前端开发专家" />
+      </div>
+      <div class="field">
+        <label>CLI 引擎预设</label>
+        <select id="botPreset">
+          <option value="agy">Antigravity (agy acp)</option>
+          <option value="dsh">DSH Desktop (dsh)</option>
+          <option value="claude">Claude Code (claude)</option>
+          <option value="codex">Codex (codex)</option>
+          <option value="gemini">Gemini CLI (gemini --acp)</option>
+          <option value="opencode">OpenCode (opencode acp)</option>
+          <option value="command">自定义命令 (command)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>权限级别（access）</label>
+        <select id="botAccess">
+          <option value="">默认（跟随 CLI）</option>
+          <option value="read">read（只读分析）</option>
+          <option value="edit">edit（可读写项目代码）</option>
+          <option value="full">full（完全执行权限）</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="botCommandField" class="field">
+      <label>启动命令（command，空格分隔或 JSON 数组）</label>
+      <input id="botCommand" type="text" placeholder='例如 ["agy", "acp"]' />
+    </div>
+
+    <div id="botProgramField" class="field hidden">
+      <label>可执行程序路径（program，可选；DSH Desktop 会自动填入包装脚本）</label>
+      <input id="botProgram" type="text" placeholder="留空表示直接从 PATH 查找" />
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label>模型（model，可探测选择或手填）</label>
+        <div class="actions">
+          <select id="botModelSelect" style="flex:1;"></select>
+          <button id="btnDialogProbe" type="button" class="small">探测</button>
+        </div>
+        <input id="botModelInput" type="text" placeholder="留空表示使用引擎默认模型" />
+      </div>
+      <div class="field">
+        <label>思考深度（effort）</label>
+        <select id="botEffortSelect"></select>
+        <input id="botEffortInput" type="text" placeholder="如 low / medium / high / xhigh，可留空" />
+      </div>
+      <div class="field">
+        <label>最大同时运行数（maxActive，可选）</label>
+        <input id="botMaxActive" type="number" min="1" max="20" placeholder="留空不限制" />
+      </div>
+      <div class="field">
+        <label>额度用完时替补 Bot（fallback，可选）</label>
+        <select id="botFallback"></select>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>专属工作目录（cwd）</label>
+      <input id="botCwd" type="text" placeholder="例如 D:\daima\KKKKautoloop" />
+    </div>
+
+    <div class="field">
+      <label>角色职责 Prompt（描述该 Bot 的专长、边界与输出规范）</label>
+      <textarea id="botRolePrompt" rows="4" placeholder="例如：你负责前端代码实现与视觉打磨，修改后必须运行语法检查并汇报改动清单..."></textarea>
+    </div>
+
+    <div class="actions" style="justify-content:flex-end; margin-top:12px;">
+      <button id="btnSaveBot" class="primary">保存 Bot 并编译同步</button>
+    </div>
+  </dialog>
+
+  <!-- 可视化定时任务（Cron）弹窗 -->
+  <dialog id="cronDialog">
+    <div class="section-title">
+      <span id="cronDialogTitle">新建定时任务</span>
+      <button id="btnCloseCronDialog" class="small">关闭</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>定时任务名称（唯一）</label>
+        <input id="cronRuleName" type="text" placeholder="例如 每日早报汇总" />
+      </div>
+      <div class="field">
+        <label>交给哪个 Bot</label>
+        <select id="cronTo"></select>
+      </div>
+      <div class="field">
+        <label>工作目录（cwd）</label>
+        <input id="cronCwd" type="text" placeholder="D:\daima\my-project" />
+      </div>
+      <div class="field">
+        <label>通知策略（tell）</label>
+        <select id="cronTell">
+          <option value="always">每轮完成都通知（推荐定时汇报）</option>
+          <option value="needed">仅在有卡片/提问时</option>
+          <option value="never">静默（仅提问与告警）</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="cron-builder">
+      <div class="cron-builder-head">
+        <strong>定时计划生成器</strong>
+        <span id="cronHumanPreview" class="badge accent">每天 09:00 执行</span>
+      </div>
+      <div class="form-grid">
+        <div class="field" style="margin-bottom:0;">
+          <label>重复方式</label>
+          <select id="cronFreq">
+            <option value="daily">每天固定时间</option>
+            <option value="weekly">每周固定星期与时间</option>
+            <option value="interval">每隔 N 小时</option>
+            <option value="custom">自定义 5 位 Cron</option>
+          </select>
+        </div>
+        <div id="cronHourField" class="field" style="margin-bottom:0;">
+          <label>小时（0-23）</label>
+          <input id="cronHour" type="number" min="0" max="23" value="9" />
+        </div>
+        <div id="cronIntervalField" class="field hidden" style="margin-bottom:0;">
+          <label>间隔小时数（1-12）</label>
+          <select id="cronInterval">
+            <option value="1">每隔 1 小时</option>
+            <option value="2">每隔 2 小时</option>
+            <option value="3">每隔 3 小时</option>
+            <option value="4">每隔 4 小时</option>
+            <option value="6">每隔 6 小时</option>
+            <option value="8">每隔 8 小时</option>
+            <option value="12">每隔 12 小时</option>
+          </select>
+        </div>
+        <div id="cronMinuteField" class="field" style="margin-bottom:0;">
+          <label>分钟（0-59）</label>
+          <input id="cronMinute" type="number" min="0" max="59" value="0" />
+        </div>
+      </div>
+
+      <div id="cronWeekdaysField" class="cron-weekdays hidden">
+        <label class="row-sub" style="margin:0;">选择星期：</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="1" checked />周一</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="2" />周二</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="3" />周三</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="4" />周四</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="5" />周五</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="6" />周六</label>
+        <label class="check-row"><input type="checkbox" name="cronDow" value="0" />周日</label>
+      </div>
+
+      <div class="field" style="margin-top:10px; margin-bottom:0;">
+        <label>生成的 5 位 Cron 表达式（分 时 日 月 周）</label>
+        <input id="cronExpr" type="text" value="0 9 * * *" placeholder="0 9 * * *" />
+      </div>
+    </div>
+
+    <div class="field" style="margin-top:12px;">
+      <label>任务提示词（prompt）</label>
+      <textarea id="cronPrompt" rows="4" placeholder="写明定时触发时 Bot 需要检查、总结或执行的内容..."></textarea>
+    </div>
+
+    <div class="actions" style="justify-content:flex-end;">
+      <button id="btnSaveCron" class="primary">校验并保存定时任务</button>
+    </div>
+  </dialog>
+
+  <!-- 规则表单弹窗（事件/通用） -->
+  <dialog id="ruleDialog">
+    <div class="section-title">
+      <span id="ruleDialogTitle">新建规则</span>
+      <button id="btnCloseRuleDialog" class="small">关闭</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>规则名称（唯一）</label>
+        <input id="rlName" type="text" placeholder="例如 GitHub PR 审核" />
+      </div>
+      <div class="field">
+        <label>触发方式</label>
+        <select id="rlWhenType">
+          <option value="event">事件触发（Source + Types）</option>
+          <option value="cron">定时触发（Cron）</option>
+        </select>
+      </div>
+      <div id="rlCronField" class="field hidden">
+        <label>Cron 表达式（如 0 9 * * * 表示每天 9 点）</label>
+        <input id="rlCron" type="text" placeholder="0 9 * * *" />
+      </div>
+      <div id="rlSourceField" class="field">
+        <label>事件来源（Source）</label>
+        <select id="rlSource"></select>
+      </div>
+      <div id="rlTypesField" class="field">
+        <label>事件类型（逗号分隔，支持 * 通配）</label>
+        <input id="rlTypes" type="text" placeholder="manual.dispatch 或 task.*" />
+      </div>
+      <div class="field">
+        <label>交给哪个 Bot / Agent</label>
+        <select id="rlTo"></select>
+      </div>
+      <div class="field">
+        <label>工作目录（cwd）</label>
+        <input id="rlCwd" type="text" placeholder="D:\daima\my-project" />
+      </div>
+      <div class="field">
+        <label>同规则并行数（parallel，可选）</label>
+        <input id="rlParallel" type="number" min="1" max="20" placeholder="留空表示按单线串行" />
+      </div>
+      <div class="field">
+        <label>通知策略（tell）</label>
+        <select id="rlTell">
+          <option value="needed">仅在有卡片/提问时（默认）</option>
+          <option value="always">每轮完成都通知</option>
+          <option value="never">静默（仅提问与告警）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>允许派发事件来源（emits.source，可选）</label>
+        <input id="rlEmitsSource" type="text" placeholder="例如 team（留空不允许派发）" />
+      </div>
+      <div class="field">
+        <label>允许派发事件类型（emits.types，逗号分隔）</label>
+        <input id="rlEmitsTypes" type="text" placeholder="例如 task.*" />
+      </div>
+    </div>
+    <label class="check-row">
+      <input id="rlResume" type="checkbox" />
+      <span>同一事项新事件续接上一轮对话（resume）</span>
+    </label>
+    <div class="field">
+      <label>关联 Skill（可选）</label>
+      <input id="rlSkill" type="text" placeholder="例如 handle-issue，可留空" />
+    </div>
+    <div class="field">
+      <label>任务提示词（prompt）</label>
+      <textarea id="rlPrompt" rows="4" placeholder="写明这一步该怎么干、如何判断完成..."></textarea>
+    </div>
+    <div class="actions" style="justify-content:flex-end;">
+      <button id="btnSaveRuleForm" class="primary">校验并保存规则</button>
+    </div>
+  </dialog>
+
+  <!-- 事件来源弹窗 -->
+  <dialog id="sourceDialog">
+    <div class="section-title">
+      <span id="sourceDialogTitle">新增事件来源</span>
+      <button id="btnCloseSourceDialog" class="small">关闭</button>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label>来源标识（仅小写字母/数字/-，如 github）</label>
+        <input id="srcId" type="text" placeholder="github" />
+      </div>
+      <div class="field">
+        <label>显示名称</label>
+        <input id="srcName" type="text" placeholder="GitHub Webhook" />
+      </div>
+      <div class="field">
+        <label>适配器类型（adapter，可选）</label>
+        <select id="srcAdapter">
+          <option value="">通用 JSON（默认）</option>
+          <option value="github">github</option>
+          <option value="linear">linear</option>
+          <option value="sentry">sentry</option>
+          <option value="generic">generic</option>
+        </select>
+      </div>
+    </div>
+    <div class="actions" style="justify-content:flex-end; margin-top:12px;">
+      <button id="btnSaveSource" class="primary">保存来源</button>
+    </div>
+  </dialog>
+
+  <!-- Webhook Secret 弹窗 -->
+  <dialog id="secretDialog">
+    <div class="section-title">
+      <span id="secretDialogTitle">配置 Webhook Secret</span>
+      <button id="btnCloseSecretDialog" class="small">关闭</button>
+    </div>
+    <div class="help-box">
+      来源：<strong id="secretSourceLabel">-</strong><br />
+      环境变量名：<code id="secretEnvLabel">-</code>（安全保存至 <code>.autoloop/secrets.env</code>，不向浏览器回显）
+    </div>
+    <div class="field">
+      <label>Webhook Secret（用于签名校验）</label>
+      <input id="secretValueInput" type="password" placeholder="输入新的 Webhook 密钥..." autocomplete="off" />
+    </div>
+    <div class="actions" style="justify-content:flex-end; margin-top:12px;">
+      <button id="btnSaveSecret" class="primary">安全保存 Secret</button>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
