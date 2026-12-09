@@ -3,7 +3,7 @@
  * 核心职责：
  * 1. 读写与原子保存 config.json / rules.json / decisions.md / secrets.env（保存 rules.json 前调用 agent-autoloop check 校验）。
  * 2. 代理中台 HTTP 接口（/v1/state、/v1/stream、/v1/events、/v1/tell 等），对外提供脱敏配置摘要（绝不向浏览器泄露明文密钥）。
- * 3. 管理中台进程生命周期（启动、停止、重启、读日志）、飞书通道绑定与双向连通测试、Bot/画布任务派发、事件源与授权记忆管理。
+ * 3. 管理中台进程生命周期（启动、停止、重启、读日志与端口冲突兜底清理）、飞书通道绑定与双向连通测试、Bot/画布任务派发、事件源与授权记忆管理。
  */
 
 import { spawn, spawnSync } from "node:child_process";
@@ -20,6 +20,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { freePort, parsePortFromUrlOrListen } from "./ports.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(__dirname, "..", "..");
@@ -304,6 +305,12 @@ export function getRestartRequiredStatus() {
   };
 }
 
+export function getHubPort(cfg = loadConfig()) {
+  const listenPort = parsePortFromUrlOrListen(cfg?.hub?.listen, 0);
+  if (listenPort > 0) return listenPort;
+  return parsePortFromUrlOrListen(cfg?.url, 3350);
+}
+
 export async function startHub() {
   const cfg = loadConfig();
   if (!cfg) return { ok: false, error: `找不到配置文件：${CONFIG_FILE}` };
@@ -380,7 +387,22 @@ export async function stopHub() {
     }
     await sleep(250);
   }
-  return { ok: false, error: "停止中台超时，端口仍在响应，请检查后台进程" };
+
+  // PID 缺失或无效时兜底按监听端口释放残留进程
+  const hubPort = getHubPort(loadConfig());
+  const freeRes = await freePort(hubPort, { label: "中台 Hub" });
+  if (freeRes.ok) {
+    if (existsSync(PID_FILE)) {
+      try {
+        unlinkSync(PID_FILE);
+      } catch {
+        /* ignore cleanup */
+      }
+    }
+    clearHubRestartRequired();
+    return { ok: true, stopped: true, freedPort: freeRes.freed };
+  }
+  return { ok: false, error: freeRes.error || "停止中台超时，端口仍在响应，请检查后台进程" };
 }
 
 export async function restartHub() {

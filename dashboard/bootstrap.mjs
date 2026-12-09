@@ -4,11 +4,11 @@
  * 1. 自动补齐进程 PATH（内置 bin 目录与当前 Node 可执行文件目录），确保跨机器可直接调用 node 与 agent-autoloop。
  * 2. 检测本地 .autoloop/config.json 是否存在；若为全新环境，自动创建 DSH Desktop 包装器（如已安装），执行 agent-autoloop init --no-service，注册所有探测到的本机 AI CLI（agy/claude/codex/gemini/opencode/dsh），设置 worker.capacity >= 4，并引导编译 workspace.json。
  * 3. 在联网允许时尽力自动安装飞书官方 CLI（@larksuite/cli，仅当本机缺失且未设置 SKIP_AUTO_INSTALL=1 时触发，失败仅警告不阻塞启动）。
- * 4. 启动 Autoloop 中台（startHub），并探测看板端口（默认 3360）是否已在运行；若已运行返回退出码 10，避免重复启动报错。
+ * 4. 启动前执行端口冲突检查与清理：中台健康则复用，若中台端口（默认 3350）被僵死或冲突进程占用则先释放再启动；每次启动看板前自动释放被占用的看板端口（默认 3360），避免意外关闭后端口残留导致无法打开。
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   createDshWrapper,
@@ -20,14 +20,17 @@ import {
   BIN_TS,
   CONFIG_FILE,
   HOME,
+  PID_FILE,
   REPO_ROOT,
   RULES_FILE,
+  getHubPort,
   loadConfig,
   loadRulesObj,
   saveConfigAtomic,
   startHub,
   validateAndSaveRules,
 } from "./lib/hub.mjs";
+import { findListeningPids, freePort, isPortBindable } from "./lib/ports.mjs";
 import { compileAndApplyWorkspace, loadOrBootstrapWorkspace } from "./lib/workspace.mjs";
 
 const DASHBOARD_PORT = Number(process.env.DASHBOARD_PORT || 3360);
@@ -182,17 +185,57 @@ function ensureLarkCliInstalled() {
   }
 }
 
-async function isDashboardAlreadyRunning(port) {
+async function isHubHealthy(hubUrl) {
   try {
-    const resp = await fetch(`http://127.0.0.1:${port}/api/config/summary`, {
-      signal: AbortSignal.timeout(1500),
+    const resp = await fetch(`${String(hubUrl || "").replace(/\/$/, "")}/healthz`, {
+      signal: AbortSignal.timeout(2000),
     });
-    if (!resp.ok) return false;
-    const data = await resp.json().catch(() => null);
-    return Boolean(data && typeof data === "object" && ("configured" in data || data.ok === true));
+    return resp.ok;
   } catch {
     return false;
   }
+}
+
+async function ensureHubReadyWithConflictCheck() {
+  const cfg = loadConfig();
+  if (!cfg) {
+    return { ok: false, error: `找不到配置文件：${CONFIG_FILE}` };
+  }
+  const hubPort = getHubPort(cfg);
+  const hubUrl = String(cfg.url || `http://127.0.0.1:${hubPort}`).replace(/\/$/, "");
+
+  if (await isHubHealthy(hubUrl)) {
+    return { ok: true, alreadyRunning: true, url: hubUrl };
+  }
+
+  const pids = findListeningPids(hubPort);
+  const bindable = await isPortBindable(hubPort);
+  if (pids.length > 0 || !bindable) {
+    console.warn(`[Port] 检测到中台端口 ${hubPort} 被无响应或冲突进程占用，正在关闭旧进程并释放端口...`);
+    const freeRes = await freePort(hubPort, { label: "中台 Hub" });
+    if (!freeRes.ok) {
+      return { ok: false, error: freeRes.error };
+    }
+    if (existsSync(PID_FILE)) {
+      try {
+        unlinkSync(PID_FILE);
+      } catch {
+        /* ignore stale pid cleanup */
+      }
+    }
+  }
+
+  return await startHub();
+}
+
+async function ensureDashboardPortFree(port) {
+  const pids = findListeningPids(port);
+  const bindable = await isPortBindable(port);
+  if (!pids.length && bindable) {
+    return { ok: true, freed: false };
+  }
+  console.warn(`[Port] 检测到看板端口 ${port} 被占用，正在关闭旧进程并释放端口...`);
+  return await freePort(port, { label: "看板控制台" });
 }
 
 async function main() {
@@ -211,7 +254,7 @@ async function main() {
     return;
   }
 
-  const hubRes = await startHub();
+  const hubRes = await ensureHubReadyWithConflictCheck();
   if (!hubRes.ok) {
     console.error(`[Hub] 启动失败：${hubRes.error || "未知错误"}`);
     process.exitCode = 1;
@@ -219,9 +262,10 @@ async function main() {
   }
   console.log(`[Hub] Ready: ${hubRes.url || hubRes.message || "ok"}`);
 
-  if (await isDashboardAlreadyRunning(DASHBOARD_PORT)) {
-    console.log(`[Dashboard] 检测到看板已在运行 (http://127.0.0.1:${DASHBOARD_PORT})，将直接打开浏览器页面。`);
-    process.exitCode = 10;
+  const dashRes = await ensureDashboardPortFree(DASHBOARD_PORT);
+  if (!dashRes.ok) {
+    console.error(`[Dashboard] ${dashRes.error || `看板端口 ${DASHBOARD_PORT} 释放失败`}`);
+    process.exitCode = 1;
   }
 }
 

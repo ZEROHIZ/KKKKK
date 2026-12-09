@@ -3,6 +3,7 @@ chcp 65001 >nul
 setlocal
 pushd "%~dp0"
 set "AGENT_AUTOLOOP_HOME=%~dp0.autoloop"
+if not defined DASHBOARD_PORT set "DASHBOARD_PORT=3360"
 set "PATH=%~dp0bin;%PATH%"
 
 call :check_node
@@ -41,12 +42,6 @@ if errorlevel 1 (
 node "%~dp0dashboard\bootstrap.mjs"
 set "BOOT_RC=%ERRORLEVEL%"
 
-if "%BOOT_RC%"=="10" (
-  start "" "http://127.0.0.1:3360"
-  popd
-  exit /b 0
-)
-
 if not "%BOOT_RC%"=="0" (
   echo [Error] 启动引导失败（退出码：%BOOT_RC%），请查看上方日志信息。
   pause
@@ -54,7 +49,7 @@ if not "%BOOT_RC%"=="0" (
   exit /b %BOOT_RC%
 )
 
-start "" "http://127.0.0.1:3360"
+start "" "http://127.0.0.1:%DASHBOARD_PORT%"
 node "%~dp0dashboard\server.mjs"
 popd
 pause
