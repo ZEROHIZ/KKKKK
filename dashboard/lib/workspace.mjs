@@ -2,17 +2,27 @@
  * Bot 卡片工作区与无限画布团队拓扑持久化及规则编译模块。
  * 核心职责：
  * 1. 读写与原子保存 .autoloop/workspace.json（Bot 卡片清单 + 画布节点/连线/协作分组），首次缺失时从现有 rules.json 自动引导。
- * 2. 将 workspace.json 编译为严格符合 protocol/rules.ts 规范的 rules.json（不向 agents 注入未定义字段，保留用户独立规则）。
- * 3. 自动生成单 Bot 直派规则（bot:<id>）、画布主节点派活/汇总规则（canvas:leader/report）、子任务规则（canvas:task）及组内互聊规则（canvas:peer，内置 MAX_HOPS=8 护栏），保存前通过 agent-autoloop check 强校验。
+ * 2. 将 workspace.json 编译为严格符合 protocol/rules.ts 规范的 rules.json（不向 agents 注入未定义字段，保留用户独立规则）；为 DSH / Claude / Codex / ACP Bot 按需生成 --patch、隔离插件 profile 与独立网络代理包装器。
+ * 3. 编译方案 A 三层统一会话架构（统一走 local 来源）：顶层总控连续对话兼同上下文验收与二级请示裁决（支持 /new 切换会话代次 s1/s2...）；中间层组长按任务 subject 隔离续接且遇不确定删改先请示总控；叶子下属单次独立会话；只读小组会议室单跳执行。保存前通过 agent-autoloop check 强校验。
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { normalizeProxyConfig } from "./bot-env-runner.mjs";
+import {
+  BOT_ENV_RUNNER_PATH,
+  DSH_WRAPPER_PATH,
+  ensureDshBotWrapper,
+  ensureGenericEnvBotWrapper,
+  removeDshBotWrapper,
+  removeGenericEnvBotWrapper,
+} from "./cli-discovery.mjs";
 import {
   DECISIONS_FILE,
   HOME,
   loadConfig,
   loadRulesObj,
+  REPO_ROOT,
   validateAndSaveRules,
   writeTextAtomic,
 } from "./hub.mjs";
@@ -20,7 +30,9 @@ import {
 export const WORKSPACE_FILE = join(HOME, "workspace.json");
 
 const ID_RE = /^[a-z][a-z0-9-]*$/;
+const PKG_RE = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i;
 const ACCESS_SET = new Set(["read", "edit", "full"]);
+const VISIBILITY_SET = new Set(["leader-summary", "full-shared", "blind-only"]);
 
 function defaultCwd() {
   return join(HOME, "try");
@@ -38,15 +50,15 @@ function clamp(num, min, max) {
 function sanitizeGroupSeg(rawId, usedSet) {
   let seg = String(rawId || "grp")
     .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "");
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
   if (!seg || !/^[a-z]/.test(seg)) seg = `g${seg ? `-${seg}` : ""}`;
-  seg = seg.slice(0, 18).replace(/[-_]+$/, "") || "g";
+  seg = seg.slice(0, 16).replace(/-+$/, "") || "g";
   let candidate = seg;
   let n = 2;
   while (usedSet.has(candidate)) {
     const suffix = `-${n++}`;
-    candidate = `${seg.slice(0, 18 - suffix.length)}${suffix}`;
+    candidate = `${seg.slice(0, 16 - suffix.length)}${suffix}`;
   }
   usedSet.add(candidate);
   return candidate;
@@ -178,6 +190,24 @@ export function normalizeWorkspace(input) {
     if (typeof item.fallback === "string" && item.fallback.trim()) {
       bot.fallback = item.fallback.trim();
     }
+    if (use === "dsh" && Array.isArray(item.dshPlugins)) {
+      const cleanPlugs = [
+        ...new Set(
+          item.dshPlugins
+            .map((p) => String(p || "").trim())
+            .filter((p) => p && PKG_RE.test(p)),
+        ),
+      ];
+      if (cleanPlugs.length) bot.dshPlugins = cleanPlugs;
+    }
+    const { proxyMode, proxyUrl } = normalizeProxyConfig({
+      proxyMode: item.proxyMode,
+      proxyUrl: item.proxyUrl,
+    });
+    if (proxyMode !== "inherit") {
+      bot.proxyMode = proxyMode;
+      if (proxyMode === "custom" && proxyUrl) bot.proxyUrl = proxyUrl;
+    }
     bots.push(bot);
   }
 
@@ -244,6 +274,10 @@ export function normalizeWorkspace(input) {
           .filter((bid) => nodeById.has(bid)),
       ),
     ];
+    const peerChat = Boolean(g.peerChat);
+    const rawLeader = typeof g.groupLeaderId === "string" ? g.groupLeaderId.trim() : "";
+    const groupLeaderId = botIds.includes(rawLeader) ? rawLeader : peerChat && botIds.length > 0 ? botIds[0] : "";
+    const visibilityMode = VISIBILITY_SET.has(g.visibilityMode) ? g.visibilityMode : "leader-summary";
     groups.push({
       id,
       name: String(g.name || `协作小组 ${groups.length + 1}`).trim() || `协作小组 ${groups.length + 1}`,
@@ -252,8 +286,10 @@ export function normalizeWorkspace(input) {
       width: Number.isFinite(Number(g.width)) ? Math.max(160, Math.round(Number(g.width))) : 360,
       height: Number.isFinite(Number(g.height)) ? Math.max(120, Math.round(Number(g.height))) : 240,
       botIds,
-      peerChat: Boolean(g.peerChat),
-      maxPeerRounds: Math.round(clamp(Number(g.maxPeerRounds ?? 2), 1, 4)),
+      peerChat,
+      groupLeaderId,
+      visibilityMode,
+      maxPeerRounds: Math.round(clamp(Number(g.maxPeerRounds ?? 3), 1, 10)),
     });
   }
 
@@ -264,7 +300,7 @@ export function normalizeWorkspace(input) {
 }
 
 function buildStrictAgentEntry(bot, workerName, allBotIds) {
-  // 严格遵循 protocol/rules.ts 允许的字段列表，绝不写入 cwd / rolePrompt 等非标准字段
+  // 严格遵循 protocol/rules.ts 允许的字段列表，绝不写入 cwd / rolePrompt / proxyMode 等非标准字段
   const agent = {
     name: bot.name,
     worker: workerName,
@@ -275,7 +311,58 @@ function buildStrictAgentEntry(bot, workerName, allBotIds) {
   } else if (bot.use === "acp") {
     agent.command = ["agy", "acp"];
   }
-  if (bot.program) agent.program = bot.program;
+
+  const hasCustomProxy = bot.proxyMode === "direct" || bot.proxyMode === "custom";
+  if (bot.use === "dsh") {
+    removeGenericEnvBotWrapper(bot.id);
+    const hasCustomPlugins = Array.isArray(bot.dshPlugins) && bot.dshPlugins.length > 0;
+    if (bot.model || bot.effort || hasCustomPlugins || hasCustomProxy) {
+      const { wrapperPath } = ensureDshBotWrapper({
+        botId: bot.id,
+        model: bot.model,
+        effort: bot.effort,
+        plugins: bot.dshPlugins,
+        proxyMode: bot.proxyMode,
+        proxyUrl: bot.proxyUrl,
+        baseProgram: bot.program,
+      });
+      agent.program = wrapperPath;
+    } else {
+      removeDshBotWrapper(bot.id);
+      if (bot.program) agent.program = bot.program;
+      else if (existsSync(DSH_WRAPPER_PATH)) agent.program = DSH_WRAPPER_PATH;
+    }
+  } else if (bot.use === "claude" || bot.use === "codex") {
+    removeDshBotWrapper(bot.id);
+    if (hasCustomProxy) {
+      const { wrapperPath } = ensureGenericEnvBotWrapper({
+        botId: bot.id,
+        defaultBin: bot.use,
+        baseProgram: bot.program,
+        proxyMode: bot.proxyMode,
+        proxyUrl: bot.proxyUrl,
+      });
+      agent.program = wrapperPath;
+    } else {
+      removeGenericEnvBotWrapper(bot.id);
+      if (bot.program) agent.program = bot.program;
+    }
+  } else {
+    removeDshBotWrapper(bot.id);
+    removeGenericEnvBotWrapper(bot.id);
+    if (hasCustomProxy && Array.isArray(agent.command) && agent.command.length) {
+      agent.command = [
+        process.execPath,
+        BOT_ENV_RUNNER_PATH,
+        "--mode",
+        bot.proxyMode,
+        ...(bot.proxyMode === "custom" && bot.proxyUrl ? ["--url", bot.proxyUrl] : []),
+        "--",
+        ...agent.command,
+      ];
+    }
+    if (bot.program) agent.program = bot.program;
+  }
   if (bot.model) agent.model = bot.model;
   if (bot.effort) agent.effort = bot.effort;
   if (bot.access && ACCESS_SET.has(bot.access)) agent.access = bot.access;
@@ -289,8 +376,23 @@ function buildStrictAgentEntry(bot, workerName, allBotIds) {
 function decisionsGuidance() {
   return (
     `执行前先阅读资料文件（context）中的事件 summary 与 detail，并优先查阅全局长期授权记忆 ${DECISIONS_FILE}` +
-    `（若当前工作目录存在 docs/decisions.md 也一并阅读遵守）。若遇到高风险操作或需要用户拍板，按协议发出 ask 卡片。`
+    `（若当前工作目录存在 docs/decisions.md 也一并阅读遵守）。`
   );
+}
+
+function readSessionPrefs() {
+  const file = join(HOME, "feishu-inbound.json");
+  if (!existsSync(file)) return { continuousChat: true, chatEpoch: 1 };
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    const epoch = Number(raw?.chatEpoch);
+    return {
+      continuousChat: raw?.continuousChat === undefined ? true : Boolean(raw.continuousChat),
+      chatEpoch: Number.isInteger(epoch) && epoch >= 1 ? epoch : 1,
+    };
+  } catch {
+    return { continuousChat: true, chatEpoch: 1 };
+  }
 }
 
 /**
@@ -350,6 +452,20 @@ export function compileWorkspaceToRules(workspace, existingRules, workerName) {
   for (const bot of ws.bots) {
     nextAgents[bot.id] = buildStrictAgentEntry(bot, resolvedWorker, botIdSet);
   }
+  // 清理已移除 Bot 遗留的 wrapper / autoloop-<id> profile
+  const binDir = join(HOME, "bin");
+  if (existsSync(binDir)) {
+    for (const file of readdirSync(binDir)) {
+      const m = /^dsh-bot-([a-z0-9-]+)\.ps1$/i.exec(file);
+      if (m && (!botIdSet.has(m[1]) || botMap.get(m[1])?.use !== "dsh")) {
+        removeDshBotWrapper(m[1]);
+      }
+      const gm = /^env-bot-([a-z0-9-]+)\.ps1$/i.exec(file);
+      if (gm && (!botIdSet.has(gm[1]) || !["claude", "codex"].includes(botMap.get(gm[1])?.use || ""))) {
+        removeGenericEnvBotWrapper(gm[1]);
+      }
+    }
+  }
   next.agents = nextAgents;
 
   const generatedRules = [];
@@ -363,44 +479,58 @@ export function compileWorkspaceToRules(workspace, existingRules, workerName) {
       cwd: bot.cwd,
       parallel: 3,
       tell: "always",
-      prompt: `${bot.rolePrompt}\n${decisionsGuidance()}`,
+      prompt: `${bot.rolePrompt}\n${decisionsGuidance()}若遇到高风险操作或需要用户拍板，按协议发出 ask 卡片。`,
     });
   }
 
-  // 2. 编译无限画布拓扑规则
+  // 2. 编译无限画布三层统一会话与二级请示架构（统一 source: "local"）
+  const { continuousChat, chatEpoch } = readSessionPrefs();
   const { nodes, edges, groups } = ws.canvas;
   const nodeMap = new Map(nodes.map((n) => [n.botId, n]));
   const delegateEdges = edges.filter((e) => e.kind === "delegate");
   const reportEdges = edges.filter((e) => e.kind === "report");
 
-  // 为每个有效 peerChat 分组分配安全且唯一的事件类型段
   const usedGroupSegs = new Set();
   const activePeerGroups = groups
     .filter((g) => g.peerChat && g.botIds.filter((id) => botMap.has(id)).length >= 2)
-    .map((g) => ({
-      ...g,
-      seg: sanitizeGroupSeg(g.id, usedGroupSegs),
-      members: g.botIds.filter((id) => botMap.has(id)),
-    }));
+    .map((g) => {
+      const members = g.botIds.filter((id) => botMap.has(id));
+      const groupLeaderId = members.includes(g.groupLeaderId) ? g.groupLeaderId : members[0];
+      return {
+        ...g,
+        seg: sanitizeGroupSeg(g.id, usedGroupSegs),
+        members,
+        groupLeaderId,
+      };
+    });
 
-  const leaderIds = new Set();
+  const inboundDelegateSet = new Set(delegateEdges.map((e) => e.to));
+  const outboundDelegateSet = new Set(delegateEdges.map((e) => e.from));
+
+  const topLeaders = new Set();
   for (const node of nodes) {
-    if (node.role === "leader") leaderIds.add(node.botId);
+    const isTopCandidate = node.role === "leader" || outboundDelegateSet.has(node.botId);
+    if (isTopCandidate && !inboundDelegateSet.has(node.botId)) {
+      topLeaders.add(node.botId);
+    }
   }
+  if (!topLeaders.size) {
+    for (const node of nodes) {
+      if (node.role === "leader") topLeaders.add(node.botId);
+    }
+  }
+
+  const middleLeaders = new Set();
+  const leafWorkers = new Set();
   for (const edge of delegateEdges) {
-    if (nodeMap.has(edge.from)) leaderIds.add(edge.from);
+    const tid = edge.to;
+    if (!nodeMap.has(tid) || topLeaders.has(tid)) continue;
+    if (outboundDelegateSet.has(tid)) middleLeaders.add(tid);
+    else leafWorkers.add(tid);
   }
 
-  const reportReceivers = new Set();
-  for (const edge of reportEdges) {
-    if (nodeMap.has(edge.to)) reportReceivers.add(edge.to);
-  }
-  for (const lid of leaderIds) {
-    if (delegateEdges.some((e) => e.from === lid)) reportReceivers.add(lid);
-  }
-
-  // 2a. 主节点派活规则 canvas:leader:<id>
-  for (const leaderId of leaderIds) {
+  // 2a. 顶层总控主节点（单一合并规则：接飞书/UI任务 + 审下级请示 + 验收汇报；连续对话不设 parallel）
+  for (const leaderId of topLeaders) {
     const leaderBot = botMap.get(leaderId);
     if (!leaderBot) continue;
     const targets = [...new Set(delegateEdges.filter((e) => e.from === leaderId).map((e) => e.to))];
@@ -408,49 +538,107 @@ export function compileWorkspaceToRules(workspace, existingRules, workerName) {
       const tb = botMap.get(tid);
       const grpNames = activePeerGroups.filter((g) => g.members.includes(tid)).map((g) => g.name);
       const grpHint = grpNames.length ? `（位于互聊小组：${grpNames.join("、")}）` : "";
-      return `- 「${tb?.name || tid}」(${tid})${grpHint}：事件类型填 \`task.${tid}\`，职责：${tb?.rolePrompt || "执行子任务"}`;
+      const roleHint = middleLeaders.has(tid) ? "【项目组长】" : "【直属成员】";
+      return `- ${roleHint}「${tb?.name || tid}」(${tid}) · 目录 \`${tb?.cwd || "-"}\`${grpHint}：派活事件填 \`task.${tid}\`，批复请示填 \`decision.to.${tid}\`，职责：${tb?.rolePrompt || "执行任务"}`;
     });
+
+    const emitTypes = targets.length
+      ? [...targets.flatMap((tid) => [`task.${tid}`, `decision.to.${tid}`]), "meeting.*"]
+      : ["task.*", "decision.to.*", "meeting.*"];
 
     const targetPrompt = targetLines.length
-      ? `你在画布中下游连接的子 Agent 如下，请按任务拆解并通过回执 events（source 自动为 team，沿用本次 subject）派发：\n${targetLines.join("\n")}`
+      ? `你的直属下级如下（仅向直属下级派活或批复）：\n${targetLines.join("\n")}`
       : "你当前在画布中尚未连接下游子 Agent，可直接完成任务并输出结论。";
 
+    const ruleName = chatEpoch > 1 ? `canvas:leader:${leaderId}:s${chatEpoch}` : `canvas:leader:${leaderId}`;
     generatedRules.push({
-      name: `canvas:leader:${leaderId}`,
-      when: { source: "local", types: [`canvas.mission.${leaderId}`] },
+      name: ruleName,
+      when: {
+        source: "local",
+        types: [`canvas.mission.${leaderId}`, `report.to.${leaderId}`, `escalate.to.${leaderId}`],
+      },
       to: leaderId,
       cwd: leaderBot.cwd,
-      emits: { source: "team", types: ["task.*", "group.*"] },
+      ...(continuousChat ? { resume: true } : {}),
+      emits: { source: "local", types: emitTypes },
       tell: "always",
       prompt:
         `${leaderBot.rolePrompt}\n` +
-        `你是画布团队主节点（Leader）。${decisionsGuidance()}\n` +
+        `你是画布团队总控主节点（全局统筹 + 用户代言人）。${decisionsGuidance()}\n` +
         `${targetPrompt}\n` +
-        `每条派发事件务必写清目标要求、验收标准并沿用相同 subject；派发完成后简述分工，等待子 Agent 汇报（report.to.${leaderId}）。`,
+        `请按资料文件（context）中的事件类型分别处理：\n` +
+        `1. 收到任务（canvas.mission.${leaderId}）：若自己能直接搞定且不需分工则直接完成；若需下级分担，为每个新任务生成简短唯一的 subject（如 t-01、proj-auth，仅含字母数字和短横线），通过回执 events 派发 \`task.<下级id>\`，写清目标与验收标准。\n` +
+        `2. 收到请示（escalate.to.${leaderId}）或卡片回答（answers）：先结合你和用户的聊天前文与长期决策库判断——若你能自主拍板，直接在回执发 \`decision.to.<下级id>\`（沿用该请示的 subject，summary 写明确批复）放行或调整方案，**不打扰用户**；若确实拿不定主意或涉及 askFirst 高风险红线，按协议发 ask 卡片问用户，等用户回答后再发 \`decision.to.<下级id>\`。\n` +
+        `3. 收到汇报（report.to.${leaderId}）：核对产出与验证结论；全部达标时在第一行给出完整清晰的总汇报通知用户；若发现缺漏可直接发 \`task.<下级id>\` 返工。`,
     });
   }
 
-  // 2b. 汇报汇总规则 canvas:report:<leaderId>
-  for (const leaderId of reportReceivers) {
-    const leaderBot = botMap.get(leaderId);
-    if (!leaderBot) continue;
+  // 2b. 中间层项目组长（按 subject 独立任务会话：parallel:4 + resume:true + tell:"needed"）
+  for (const midId of middleLeaders) {
+    const midBot = botMap.get(midId);
+    if (!midBot) continue;
+
+    const myUppers = [
+      ...new Set([
+        ...reportEdges.filter((e) => e.from === midId).map((e) => e.to),
+        ...delegateEdges.filter((e) => e.to === midId).map((e) => e.from),
+      ]),
+    ];
+    const directChildren = [...new Set(delegateEdges.filter((e) => e.from === midId).map((e) => e.to))];
+    const myPeerGroups = activePeerGroups.filter((g) => g.members.includes(midId));
+
+    const childLines = directChildren.map((cid) => {
+      const cb = botMap.get(cid);
+      const grpNames = activePeerGroups.filter((g) => g.members.includes(cid)).map((g) => g.name);
+      const grpHint = grpNames.length ? `（互聊小组：${grpNames.join("、")}）` : "";
+      return `- 「${cb?.name || cid}」(${cid}) · 目录 \`${cb?.cwd || "-"}\`${grpHint}：派活填 \`task.${cid}\`，批复填 \`decision.to.${cid}\`，职责：${cb?.rolePrompt || "执行子任务"}`;
+    });
+
+    const allowedTypes = [
+      ...new Set([
+        ...directChildren.flatMap((cid) => [`task.${cid}`, `decision.to.${cid}`]),
+        ...myUppers.flatMap((uid) => [`report.to.${uid}`, `escalate.to.${uid}`]),
+        ...myPeerGroups.map((g) => `meeting.${g.seg}`),
+      ]),
+    ];
+    const primaryUpper = myUppers[0] || "";
+
+    const peerHint = myPeerGroups.length
+      ? "\n" +
+        myPeerGroups
+          .map(
+            (g) =>
+              `你同时属于只读讨论小组「${g.name}」（组长：${g.groupLeaderId}），必要评审可在回执发送 \`meeting.${g.seg}\`（单跳只读讨论）。`,
+          )
+          .join("\n")
+      : "";
+
     generatedRules.push({
-      name: `canvas:report:${leaderId}`,
-      when: { source: "team", types: [`report.to.${leaderId}`] },
-      to: leaderId,
-      cwd: leaderBot.cwd,
+      name: `canvas:task:${midId}`,
+      when: {
+        source: "local",
+        types: [`task.${midId}`, `report.to.${midId}`, `escalate.to.${midId}`, `decision.to.${midId}`],
+      },
+      to: midId,
+      cwd: midBot.cwd,
+      parallel: 4,
       resume: true,
-      tell: "always",
+      tell: "needed",
+      ...(allowedTypes.length ? { emits: { source: "local", types: allowedTypes } } : {}),
       prompt:
-        `${leaderBot.rolePrompt}\n` +
-        `你是团队主节点。阅读资料文件（context）中子 Agent 发回的 \`report.to.${leaderId}\` 汇报，核对产出、改动路径与验证结果。` +
-        `如子任务已全部达成目标，在第一行给出清晰完整的汇总结论通知用户；如有缺漏或需用户决策，说明进展并按需发 ask 卡片。`,
+        `${midBot.rolePrompt}\n` +
+        `你是项目组长（负责目录：${midBot.cwd}），按当前任务上下文推进（不要直接弹 ask 卡片打扰用户，不确定请示上级总控）。${decisionsGuidance()}\n` +
+        `你的直属下属如下（仅可派给直属下属）：\n${childLines.join("\n")}\n` +
+        `请按事件类型处理（回执务必沿用当前 subject）：\n` +
+        `1. 收到新任务（task.${midId}）：先审视是否存在不确定的删除或高风险变更——若有，**在派工前一次集中发送 \`escalate.to.${primaryUpper}\` 向总控请示**并等待批复（控制跳数）；确定后拆解派发 \`task.<下属id>\`。\n` +
+        `2. 收到总控批复（decision.to.${midId}）：严格按批复意见继续拆解或调整下属执行。\n` +
+        `3. 收到下属请示（escalate.to.${midId}）：你能决断就直接发 \`decision.to.<下属id>\`；拿不准就转请总控 \`escalate.to.${primaryUpper}\`。\n` +
+        `4. 收到下属汇报（report.to.${midId}）：核对全部子任务均达标后，发送 \`report.to.${primaryUpper}\` 向总控汇报总结；有缺漏则发 \`task.<下属id>\` 返工。${peerHint}`,
     });
   }
 
-  // 2c. 子任务执行规则 canvas:task:<to>
-  const delegateTargets = [...new Set(delegateEdges.map((e) => e.to))];
-  for (const targetId of delegateTargets) {
+  // 2c. 叶子执行成员（用完即抛的干净单次会话：不开 resume）
+  for (const targetId of leafWorkers) {
     const targetBot = botMap.get(targetId);
     if (!targetBot) continue;
 
@@ -461,74 +649,92 @@ export function compileWorkspaceToRules(workspace, existingRules, workerName) {
       ]),
     ];
     const reportTypes = myLeaders.map((lid) => `report.to.${lid}`);
+    const escalateTypes = myLeaders.map((lid) => `escalate.to.${lid}`);
     const myPeerGroups = activePeerGroups.filter((g) => g.members.includes(targetId));
-    const peerEmitTypes = myPeerGroups.map((g) => `group.${g.seg}.*`);
-    const allowedTypes = [...new Set([...reportTypes, ...peerEmitTypes])];
+    const peerEmitTypes = myPeerGroups.map((g) => `meeting.${g.seg}`);
+    const allowedTypes = [...new Set([...reportTypes, ...escalateTypes, ...peerEmitTypes])];
 
-    const reportHint = reportTypes.length
-      ? `完成后务必在回执 events 中发送 \`${reportTypes[0]}\`（保留原 subject，summary 写结论，detail 写关键路径与验证输出）向主节点汇报。`
+    const primaryLeader = myLeaders[0] || "";
+    const reportHint = primaryLeader
+      ? `遇不确定的删改或高风险方案不要擅自拍板也不要直接弹用户，可在回执发 \`escalate.to.${primaryLeader}\`（保留原 subject）向上级请示并停下等待 \`decision.to.${targetId}\` 批复；全部完成并核验后务必发送 \`report.to.${primaryLeader}\`（保留原 subject，summary 写结论，detail 写文件路径与验证输出）向上级汇报。`
       : "完成后在结论中清晰汇报结果与验证情况。";
 
     const peerHint = myPeerGroups.length
       ? myPeerGroups
           .map((g) => {
             const peers = g.members.filter((id) => id !== targetId);
-            return `你属于可互聊小组「${g.name}」（同组成员：${peers.join("、")}），如需对接接口或协同核对，可发 \`group.${g.seg}.to.<成员id>\` 或 \`group.${g.seg}.all\`（最多互聊 ${g.maxPeerRounds} 轮，严格遵守中台 MAX_HOPS=8 上限）。`;
+            return (
+              `你属于只读讨论小组「${g.name}」（组长：${g.groupLeaderId}，同组成员：${peers.join("、")}）。` +
+              `平时独立能直接做完的任务照常完成并按连线汇报；` +
+              `若判断需要召开小组评审或跨角色讨论，请在回执 events 中发送 \`meeting.${g.seg}\`（保留原 subject，summary 写会议议题，detail 写背景资料）。` +
+              `系统将在只读会议室内完成多轮讨论（仅占 1 跳且严禁改文件），散会后由组长自主决定是否上报上级节点。`
+            );
           })
           .join("\n")
       : "";
 
     generatedRules.push({
       name: `canvas:task:${targetId}`,
-      when: { source: "team", types: [`task.${targetId}`] },
+      when: { source: "local", types: [`task.${targetId}`, `decision.to.${targetId}`] },
       to: targetId,
       cwd: targetBot.cwd,
       parallel: 2,
-      ...(allowedTypes.length ? { emits: { source: "team", types: allowedTypes } } : {}),
+      ...(allowedTypes.length ? { emits: { source: "local", types: allowedTypes } } : {}),
       prompt: `${targetBot.rolePrompt}\n${decisionsGuidance()}\n${reportHint}${peerHint ? `\n${peerHint}` : ""}`,
     });
   }
 
-  // 2d. 组内互聊规则 canvas:peer:<groupSeg>:<memberId>
+  // 2d. 仅收额外 report 连线但既非顶层总控也非中间组长的兼容兜底规则
+  const coveredReceivers = new Set([...topLeaders, ...middleLeaders]);
+  for (const edge of reportEdges) {
+    const lid = edge.to;
+    if (!nodeMap.has(lid) || coveredReceivers.has(lid)) continue;
+    const lb = botMap.get(lid);
+    if (!lb) continue;
+    coveredReceivers.add(lid);
+    generatedRules.push({
+      name: `canvas:report:${lid}`,
+      when: { source: "local", types: [`report.to.${lid}`, `escalate.to.${lid}`] },
+      to: lid,
+      cwd: lb.cwd,
+      resume: true,
+      tell: "always",
+      prompt: `${lb.rolePrompt}\n请阅读下级汇报并给出总结。`,
+    });
+  }
+
+  // 2e. 只读小组会议室规则（统一 source: "local"，整场多轮讨论在中台只占 1 跳，强制只读不改文件）
+  const meetingRunnerPath = join(REPO_ROOT, "dashboard", "lib", "meeting-runner.mjs");
   for (const group of activePeerGroups) {
-    for (const memberId of group.members) {
-      const memberBot = botMap.get(memberId);
-      if (!memberBot) continue;
+    const leaderBot = botMap.get(group.groupLeaderId) || botMap.get(group.members[0]);
+    if (!leaderBot) continue;
 
-      const peers = group.members.filter((id) => id !== memberId);
-      const memberLeaders = [
-        ...new Set([
-          ...reportEdges.filter((e) => e.from === memberId).map((e) => e.to),
-          ...delegateEdges.filter((e) => e.to === memberId).map((e) => e.from),
-        ]),
-      ];
-      const fallbackLeaders = memberLeaders.length ? memberLeaders : [...leaderIds];
-      const leaderReportTypes = fallbackLeaders.map((lid) => `report.to.${lid}`);
-      const emitTypes = [...new Set([`group.${group.seg}.*`, ...leaderReportTypes])];
+    const meetingAgentId = `meeting-${group.seg}`;
+    next.agents[meetingAgentId] = {
+      name: `会议室：${group.name}`,
+      worker: resolvedWorker,
+      use: "command",
+      command: [process.execPath, meetingRunnerPath, "--group", group.id],
+    };
 
-      const reportTargetText = leaderReportTypes.length
-        ? `发送 \`${leaderReportTypes[0]}\` 向主节点汇报最终结论`
-        : "直接输出最终结论";
+    const groupLeaders = [
+      ...new Set([
+        ...reportEdges.filter((e) => group.members.includes(e.from)).map((e) => e.to),
+        ...delegateEdges.filter((e) => group.members.includes(e.to)).map((e) => e.from),
+      ]),
+    ];
+    const fallbackLeaders = groupLeaders.length ? groupLeaders : [...topLeaders];
+    const leaderReportTypes = fallbackLeaders.map((lid) => `report.to.${lid}`);
+    const emitsBlock = leaderReportTypes.length ? { emits: { source: "local", types: leaderReportTypes } } : {};
 
-      generatedRules.push({
-        name: `canvas:peer:${group.seg}:${memberId}`,
-        when: {
-          source: "team",
-          types: [`group.${group.seg}.to.${memberId}`, `group.${group.seg}.all`],
-        },
-        to: memberId,
-        cwd: memberBot.cwd,
-        parallel: 2,
-        resume: true,
-        emits: { source: "team", types: emitTypes },
-        prompt:
-          `${memberBot.rolePrompt}\n` +
-          `你正在小组「${group.name}」内与同伴（${peers.join("、")}）进行 Peer 协作沟通。${decisionsGuidance()}\n` +
-          `【防死循环护栏（务必严格遵守）】中台内核限制事件链最多 MAX_HOPS=8 跳，且本小组约定最多进行 ${group.maxPeerRounds} 轮互聊。` +
-          `请检查 context.events 中的 hops 字段与历史往来：仅在确需同伴补充信息时再发 \`group.${group.seg}.to.<成员id>\`（绝不无意义寒暄或重复确认）；` +
-          `一旦达成共识、或已达到 ${group.maxPeerRounds} 轮、或 hops >= 6，立刻停止组内互聊并${reportTargetText}！`,
-      });
-    }
+    generatedRules.push({
+      name: `canvas:meeting:${group.seg}`,
+      when: { source: "local", types: [`meeting.${group.seg}`] },
+      to: meetingAgentId,
+      cwd: leaderBot.cwd,
+      tell: leaderReportTypes.length ? "needed" : "always",
+      ...emitsBlock,
+    });
   }
 
   next.rules = [...preservedRules, ...generatedRules];
@@ -540,13 +746,19 @@ export function compileWorkspaceToRules(workspace, existingRules, workerName) {
       preservedRulesCount: preservedRules.length,
       generatedRulesCount: generatedRules.length,
       totalRulesCount: next.rules.length,
-      leaders: [...leaderIds],
-      workers: delegateTargets,
+      leaders: [...topLeaders],
+      middleLeaders: [...middleLeaders],
+      workers: [...leafWorkers],
+      chatEpoch,
+      continuousChat,
       peerGroups: activePeerGroups.map((g) => ({
         id: g.id,
         name: g.name,
         members: g.members,
+        groupLeaderId: g.groupLeaderId,
+        visibilityMode: g.visibilityMode,
         maxPeerRounds: g.maxPeerRounds,
+        meetingEvent: `meeting.${g.seg}`,
       })),
     },
   };

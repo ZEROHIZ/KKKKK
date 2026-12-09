@@ -8,11 +8,11 @@
  * 2. 支持 Bot 节点拖拽吸附（10px 网格）、主/子角色切换、实时运行状态灯（在线/运行中/待拍板/离线）、
  *    端口拖拽与连线模式创建有向边（delegate 蓝色实线 / report 绿色虚线）及边选中浮窗编辑。
  * 3. 支持框选成组（CanvasGroup）自动纳管内部子 Agent、组框拖拽联动与缩放、重命名、
- *    组内互聊开关（peerChat）与最大互聊轮次（1~4），并自动绘制组内紫色点线互聊连线。
+ *    组内互聊开关（peerChat）、指定组长主持（groupLeaderId）、发言可见策略（visibilityMode）、最大轮次（1~10）与一键发起只读会议，并自动绘制组内紫色点线与直连下级展示。
  *
  * 对外接口契约：
  * export function createInfiniteCanvas({
- *   container, getWorkspace, getState, onChange, onCompile, onDispatchLeader, onInspectBot, onToast
+ *   container, getWorkspace, getState, onChange, onCompile, onDispatchLeader, onInspectBot, onStartMeeting, onOpenMeetings, onToast
  * }) => { render(), fitView(), setWorkspace(ws), setState(st) }
  */
 
@@ -325,6 +325,7 @@ const CANVAS_STYLES = `
 .ic-tag.green { color: var(--ic-green); border-color: rgba(63, 185, 80, 0.4); background: rgba(63, 185, 80, 0.1); }
 .ic-tag.purple { color: var(--ic-purple); border-color: rgba(188, 140, 255, 0.4); background: rgba(188, 140, 255, 0.1); }
 .ic-tag.yellow { color: #e3b341; border-color: rgba(210, 153, 34, 0.45); background: rgba(210, 153, 34, 0.12); }
+.ic-tag.leader-badge { color: #ffd37a; border-color: rgba(227, 179, 65, 0.65); background: rgba(210, 153, 34, 0.22); font-weight: 600; }
 
 /* 无限画布视口 */
 .ic-stage {
@@ -450,14 +451,52 @@ const CANVAS_STYLES = `
   color: var(--ic-muted);
 }
 
-.ic-group-rounds select {
+.ic-group-rounds select,
+.ic-group-leader select,
+.ic-group-vis select {
   width: auto;
+  max-width: 112px;
   padding: 1px 4px;
   font-size: 11px;
   border-radius: 4px;
   background: var(--ic-bg);
   color: var(--ic-text);
   border: 1px solid var(--ic-border);
+}
+
+.ic-group-leader {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: #e3b341;
+}
+
+.ic-group-vis {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--ic-purple);
+}
+
+.ic-group-meet {
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  cursor: pointer;
+  border: 1px solid rgba(188, 140, 255, 0.5);
+  background: rgba(188, 140, 255, 0.16);
+  color: #e2c5ff;
+}
+
+.ic-group-meet:hover:not(:disabled) {
+  background: rgba(188, 140, 255, 0.28);
+}
+
+.ic-group-meet:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .ic-group-del {
@@ -637,6 +676,12 @@ const CANVAS_STYLES = `
   color: #79c0ff;
 }
 
+.ic-role-btn.mid {
+  background: rgba(163, 113, 247, 0.16);
+  border-color: rgba(163, 113, 247, 0.58);
+  color: #d2a8ff;
+}
+
 .ic-role-btn.worker {
   background: rgba(63, 185, 80, 0.12);
   border-color: rgba(63, 185, 80, 0.45);
@@ -676,6 +721,18 @@ const CANVAS_STYLES = `
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
+}
+
+.ic-node-subs {
+  font-size: 11px;
+  color: #79c0ff;
+  background: rgba(88, 166, 255, 0.08);
+  border: 1px solid rgba(88, 166, 255, 0.25);
+  border-radius: 5px;
+  padding: 2px 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ic-node-footer {
@@ -1119,17 +1176,28 @@ function normalizeWorkspace(ws) {
       }))
     : [];
   const groups = Array.isArray(rawCanvas.groups)
-    ? rawCanvas.groups.map((g, i) => ({
-        id: String(g.id || `g${i + 1}`),
-        name: String(g.name || `协作组 ${i + 1}`),
-        x: Number.isFinite(Number(g.x)) ? Number(g.x) : 40,
-        y: Number.isFinite(Number(g.y)) ? Number(g.y) : 40,
-        width: Math.max(180, Number.isFinite(Number(g.width)) ? Number(g.width) : 320),
-        height: Math.max(140, Number.isFinite(Number(g.height)) ? Number(g.height) : 240),
-        botIds: Array.isArray(g.botIds) ? [...new Set(g.botIds.map(String))] : [],
-        peerChat: Boolean(g.peerChat),
-        maxPeerRounds: clamp(Math.round(Number(g.maxPeerRounds) || 2), 1, 4),
-      }))
+    ? rawCanvas.groups.map((g, i) => {
+        const botIds = Array.isArray(g.botIds) ? [...new Set(g.botIds.map(String))] : [];
+        const peerChat = Boolean(g.peerChat);
+        const rawLeader = typeof g.groupLeaderId === "string" ? g.groupLeaderId.trim() : "";
+        const groupLeaderId = botIds.includes(rawLeader) ? rawLeader : peerChat && botIds.length > 0 ? botIds[0] : "";
+        const visibilityMode = ["leader-summary", "full-shared", "blind-only"].includes(g.visibilityMode)
+          ? g.visibilityMode
+          : "leader-summary";
+        return {
+          id: String(g.id || `g${i + 1}`),
+          name: String(g.name || `协作组 ${i + 1}`),
+          x: Number.isFinite(Number(g.x)) ? Number(g.x) : 40,
+          y: Number.isFinite(Number(g.y)) ? Number(g.y) : 40,
+          width: Math.max(180, Number.isFinite(Number(g.width)) ? Number(g.width) : 320),
+          height: Math.max(140, Number.isFinite(Number(g.height)) ? Number(g.height) : 240),
+          botIds,
+          peerChat,
+          groupLeaderId,
+          visibilityMode,
+          maxPeerRounds: clamp(Math.round(Number(g.maxPeerRounds) || 3), 1, 10),
+        };
+      })
     : [];
   base.bots = bots;
   base.canvas = { viewport, nodes, edges, groups };
@@ -1166,6 +1234,7 @@ function resolveBotStatus(botId, st) {
     return (
       ruleName === `bot:${botId}` ||
       ruleName === `canvas:leader:${botId}` ||
+      ruleName.startsWith(`canvas:leader:${botId}:s`) ||
       ruleName === `canvas:task:${botId}` ||
       ruleName === `canvas:report:${botId}` ||
       ruleName.endsWith(`:${botId}`)
@@ -1200,6 +1269,8 @@ export function createInfiniteCanvas({
   onCompile,
   onDispatchLeader,
   onInspectBot,
+  onStartMeeting,
+  onOpenMeetings,
   onToast,
 } = {}) {
   if (!container) {
@@ -1255,7 +1326,8 @@ export function createInfiniteCanvas({
       </div>
 
       <div class="ic-tb-group">
-        <span class="ic-hop-pill idle" data-role="hop-pill">MAX_HOPS=8 护栏</span>
+        <span class="ic-hop-pill idle" data-role="hop-pill">只读会议室 · 整场1跳</span>
+        <button type="button" class="ic-btn" data-action="meetings" title="查看所有小组只读会议记录与纪要回放">会议记录</button>
         <button type="button" class="ic-btn primary" data-action="compile">校验并应用到中台</button>
         <button type="button" class="ic-btn accent" data-action="dispatch">向主 Agent 派活</button>
       </div>
@@ -1384,6 +1456,11 @@ export function createInfiniteCanvas({
         }
       }
       grp.botIds = members;
+      if (grp.groupLeaderId && !members.includes(grp.groupLeaderId)) {
+        grp.groupLeaderId = members[0] || "";
+      } else if (!grp.groupLeaderId && grp.peerChat && members.length > 0) {
+        grp.groupLeaderId = members[0];
+      }
     }
   }
 
@@ -1434,17 +1511,17 @@ export function createInfiniteCanvas({
 
   function renderToolbarState() {
     const peerGroups = workspace.canvas.groups.filter((g) => g.peerChat && g.botIds.length >= 2);
-    const maxRounds = peerGroups.reduce((m, g) => Math.max(m, g.maxPeerRounds || 2), 0);
+    const maxRounds = peerGroups.reduce((m, g) => Math.max(m, g.maxPeerRounds || 3), 0);
     if (peerGroups.length > 0) {
       el.hopPill.className = "ic-hop-pill";
-      el.hopPill.textContent = `⚠ MAX_HOPS=8 护栏（${peerGroups.length} 个互聊组 · ≤${maxRounds}轮）`;
+      el.hopPill.textContent = `只读会议室（${peerGroups.length}组 · 整场1跳 · ≤${maxRounds}轮）`;
       el.hopPill.title =
-        "内核硬护栏 MAX_HOPS=8：单条协作事件链最多传播 8 跳。开启组内互聊时请将互聊轮次控制在 1~4 轮，确保子 Agent 有足够跳数向主 Agent 汇报。";
+        "只读小组会议室（方案二）：讨论阶段强制切只读禁止修改文件，整场多轮会议仅占内核 1 跳，散会由组长决定是否上报主节点。";
     } else {
       el.hopPill.className = "ic-hop-pill idle";
-      el.hopPill.textContent = "MAX_HOPS=8 护栏";
+      el.hopPill.textContent = "只读会议室 · 整场1跳";
       el.hopPill.title =
-        "内核硬护栏 MAX_HOPS=8：开启组内互聊（peerChat）后，系统会在提示词中约束互聊轮次并受内核 8 跳上限保护。";
+        "框选子 Agent 并开启「组内互相沟通」后，将自动编译为只读小组会议室（讨论禁改文件，整场仅占 1 跳）。";
     }
 
     el.btnCompile.disabled = isCompiling;
@@ -1522,12 +1599,31 @@ export function createInfiniteCanvas({
 
   function renderGroups() {
     const groups = workspace.canvas.groups;
+    const botMap = getBotMap();
     el.groupsLayer.innerHTML = groups
       .map((g) => {
-        const count = (g.botIds || []).length;
-        const roundOpts = [1, 2, 3, 4]
+        const botIds = g.botIds || [];
+        const count = botIds.length;
+        const activeLeader = botIds.includes(g.groupLeaderId) ? g.groupLeaderId : botIds[0] || "";
+        const leaderOpts = botIds.length
+          ? botIds
+              .map((bid) => {
+                const bName = botMap.get(bid)?.name || bid;
+                return `<option value="${esc(bid)}" ${activeLeader === bid ? "selected" : ""}>${esc(bName)}</option>`;
+              })
+              .join("")
+          : `<option value="">无成员</option>`;
+        const roundOpts = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
           .map((n) => `<option value="${n}" ${g.maxPeerRounds === n ? "selected" : ""}>${n}轮</option>`)
           .join("");
+        const visOpts = [
+          ["leader-summary", "摘要共享(推荐)"],
+          ["full-shared", "全员原文"],
+          ["blind-only", "仅组长可见"],
+        ]
+          .map(([v, lbl]) => `<option value="${v}" ${(g.visibilityMode || "leader-summary") === v ? "selected" : ""}>${lbl}</option>`)
+          .join("");
+        const canMeet = g.peerChat && count >= 2;
         return `
           <div class="ic-group ${g.peerChat ? "peer-on" : ""}"
                data-group-id="${esc(g.id)}"
@@ -1535,14 +1631,23 @@ export function createInfiniteCanvas({
             <div class="ic-group-header" data-group-drag="${esc(g.id)}">
               <input type="text" class="ic-group-name" data-group-name="${esc(g.id)}" value="${esc(g.name)}" title="点击重命名分组" />
               <span class="ic-tag ${g.peerChat ? "purple" : ""}">${count} 个子 Agent</span>
-              <label class="ic-group-check" title="开启后，框内子 Agent 可互相通信讨论，再向主 Agent 汇报">
+              <label class="ic-group-check" title="开启后启用只读小组会议室（讨论强制只读，整场只占1跳）；关闭时各自直接向主 Agent 汇报">
                 <input type="checkbox" data-group-peer="${esc(g.id)}" ${g.peerChat ? "checked" : ""} />
                 <span>组内互相沟通</span>
               </label>
-              <label class="ic-group-rounds" title="每个子 Agent 最多互聊轮次（受内核 MAX_HOPS=8 护栏限制）">
+              <label class="ic-group-leader" title="指定组长：负责中场总结与决定散会后是否汇报主 Agent">
+                <span>组长</span>
+                <select data-group-leader="${esc(g.id)}" ${g.peerChat && count ? "" : "disabled"}>${leaderOpts}</select>
+              </label>
+              <label class="ic-group-vis" title="首轮始终并行盲说防从众；第2轮起按所选策略共享信息">
+                <span>可见</span>
+                <select data-group-visibility="${esc(g.id)}" ${g.peerChat ? "" : "disabled"}>${visOpts}</select>
+              </label>
+              <label class="ic-group-rounds" title="只读会议室最大轮次上限（1~10轮，整场仅占1跳）">
                 <span>上限</span>
                 <select data-group-rounds="${esc(g.id)}" ${g.peerChat ? "" : "disabled"}>${roundOpts}</select>
               </label>
+              <button type="button" class="ic-group-meet" data-group-meet="${esc(g.id)}" ${canMeet ? "" : "disabled"} title="直接召开该小组只读讨论会议">开会</button>
               <button type="button" class="ic-group-del" data-group-del="${esc(g.id)}" title="删除分组框（保留内部 Bot 节点）">✕</button>
             </div>
             <div class="ic-group-resize" data-group-resize="${esc(g.id)}" title="拖拽右下角调整分组框大小"></div>
@@ -1555,6 +1660,26 @@ export function createInfiniteCanvas({
   function renderNodes() {
     const botMap = getBotMap();
     const validNodes = getValidNodes();
+    const nodeIdSet = new Set(validNodes.map((n) => n.botId));
+
+    // 计算当前每个开启互聊小组的组长集合与每个节点的直接下级集合
+    const groupLeaderMap = new Map();
+    for (const grp of workspace.canvas.groups) {
+      if (!grp.peerChat || (grp.botIds || []).length < 2) continue;
+      const gl = grp.botIds.includes(grp.groupLeaderId) ? grp.groupLeaderId : grp.botIds[0];
+      if (gl) {
+        const list = groupLeaderMap.get(gl) || [];
+        list.push(grp.name);
+        groupLeaderMap.set(gl, list);
+      }
+    }
+    const directSubsMap = new Map();
+    for (const edge of workspace.canvas.edges) {
+      if (edge.kind !== "delegate" || !nodeIdSet.has(edge.from) || !nodeIdSet.has(edge.to)) continue;
+      const list = directSubsMap.get(edge.from) || [];
+      if (!list.includes(edge.to)) list.push(edge.to);
+      directSubsMap.set(edge.from, list);
+    }
 
     if (validNodes.length === 0) {
       el.nodesLayer.innerHTML = "";
@@ -1575,14 +1700,22 @@ export function createInfiniteCanvas({
 
     el.emptyHint.style.display = "none";
 
+    const delegateEdgesList = (workspace.canvas?.edges || []).filter((e) => e.kind === "delegate");
     el.nodesLayer.innerHTML = validNodes
       .map((node) => {
         const bot = botMap.get(node.botId);
         const isLeader = node.role === "leader";
+        const hasUpstream = delegateEdgesList.some((e) => e.to === node.botId);
+        const hasDownstream = delegateEdgesList.some((e) => e.from === node.botId);
+        const isMiddleLeader = hasUpstream && hasDownstream;
+        const roleBtnClass = isMiddleLeader ? "mid" : isLeader ? "leader" : "worker";
+        const roleBtnLabel = isMiddleLeader ? "项目组长" : isLeader ? "总控主 Agent" : "子 Agent";
         const status = resolveBotStatus(node.botId, state);
         const selected = selectedNodeId === node.botId;
         const cliText = bot.use || "acp";
         const promptPreview = (bot.rolePrompt || "").trim();
+        const leadGroups = groupLeaderMap.get(node.botId) || [];
+        const directSubNames = (directSubsMap.get(node.botId) || []).map((id) => botMap.get(id)?.name || id);
         return `
           <div class="ic-node ${isLeader ? "role-leader" : "role-worker"} ${selected ? "is-selected" : ""}"
                data-node-id="${esc(node.botId)}"
@@ -1597,20 +1730,22 @@ export function createInfiniteCanvas({
                 <span class="ic-status-dot ${status.cls}" data-status-dot="${esc(node.botId)}" title="${esc(status.tip)}"></span>
                 <span class="ic-node-name" title="${esc(bot.name || bot.id)} (${esc(bot.id)})">${esc(bot.name || bot.id)}</span>
               </div>
-              <button type="button" class="ic-role-btn ${isLeader ? "leader" : "worker"}"
+              <button type="button" class="ic-role-btn ${roleBtnClass}"
                       data-toggle-role="${esc(node.botId)}"
                       title="点击切换主 Agent (Leader) / 子 Agent (Worker)">
-                ${isLeader ? "主 Agent" : "子 Agent"}
+                ${roleBtnLabel}
               </button>
             </div>
 
             <div class="ic-node-body">
               <div class="ic-node-badges">
                 <span class="ic-tag">${esc(cliText)}</span>
+                ${leadGroups.length ? `<span class="ic-tag leader-badge" title="负责主持小组「${esc(leadGroups.join("、"))}」讨论并决定是否汇报">★ 组长</span>` : ""}
                 ${bot.model ? `<span class="ic-tag blue" title="模型：${esc(bot.model)}">${esc(bot.model)}</span>` : ""}
                 ${bot.effort ? `<span class="ic-tag purple">深度:${esc(bot.effort)}</span>` : ""}
               </div>
               <div class="ic-node-cwd" title="${esc(bot.cwd || "")}">📁 ${esc(shortPath(bot.cwd))}</div>
+              ${directSubNames.length ? `<div class="ic-node-subs" title="直连下级：${esc(directSubNames.join("、"))}">↳ 直连下级：${esc(directSubNames.join("、"))}</div>` : ""}
               ${promptPreview ? `<div class="ic-node-prompt" title="${esc(promptPreview)}">${esc(promptPreview)}</div>` : ""}
             </div>
 
@@ -1925,9 +2060,23 @@ export function createInfiniteCanvas({
         const sep = grp.peerChat && grpDelegated.length >= 2 ? " ⇄ " : "、";
         const membersLabel = grpDelegated.map(nameOf).join(sep);
         const anyReport = grpDelegated.some((id) => reportingIds.has(id));
-        const tail = anyReport ? ` ──汇报──▶ 主节点 ${lName}` : "（未连回汇报箭头）";
-        const roundTag = grp.peerChat && grpDelegated.length >= 2 ? ` · 互聊≤${grp.maxPeerRounds}轮` : "";
-        flows.push(`主节点 ${lName} ──派活──▶ [${grp.name}: ${membersLabel}${roundTag}]${tail}`);
+        const glId = (grp.botIds || []).includes(grp.groupLeaderId) ? grp.groupLeaderId : grp.botIds?.[0] || "";
+        const leaderTag = grp.peerChat && grpDelegated.length >= 2 && glId ? ` · 组长:${nameOf(glId)}` : "";
+        const visLabel =
+          grp.visibilityMode === "full-shared"
+            ? "全员原文"
+            : grp.visibilityMode === "blind-only"
+              ? "仅组长可见"
+              : "摘要共享";
+        const tail =
+          grp.peerChat && grpDelegated.length >= 2
+            ? " ──▶ 只读会议室(1跳) · 组长自主决定是否汇报"
+            : anyReport
+              ? ` ──汇报──▶ 主节点 ${lName}`
+              : "（未连回汇报箭头）";
+        const roundTag =
+          grp.peerChat && grpDelegated.length >= 2 ? ` · ${visLabel} · ≤${grp.maxPeerRounds}轮` : "";
+        flows.push(`主节点 ${lName} ──派活──▶ [${grp.name}: ${membersLabel}${leaderTag}${roundTag}]${tail}`);
       }
 
       // 再展示未在任何分组中的独立子 Agent
@@ -2342,6 +2491,10 @@ export function createInfiniteCanvas({
         fitView();
         return;
       }
+      if (act === "meetings") {
+        onOpenMeetings?.();
+        return;
+      }
       if (act === "quick-layout") {
         applyQuickMasterSubLayout();
         return;
@@ -2443,6 +2596,14 @@ export function createInfiniteCanvas({
       return;
     }
 
+    const groupMeetBtn = target.closest("[data-group-meet]");
+    if (groupMeetBtn) {
+      e.stopPropagation();
+      const grp = workspace.canvas.groups.find((g) => g.id === groupMeetBtn.dataset.groupMeet);
+      if (grp) onStartMeeting?.(deepClone(grp));
+      return;
+    }
+
     // 分组删除
     const groupDelBtn = target.closest("[data-group-del]");
     if (groupDelBtn) {
@@ -2494,14 +2655,33 @@ export function createInfiniteCanvas({
       const grp = workspace.canvas.groups.find((g) => g.id === target.dataset.groupPeer);
       if (!grp) return;
       grp.peerChat = Boolean(target.checked);
+      if (grp.peerChat && (!grp.groupLeaderId || !(grp.botIds || []).includes(grp.groupLeaderId))) {
+        grp.groupLeaderId = grp.botIds?.[0] || "";
+      }
       renderAll();
+      emitChange(false);
+      return;
+    }
+    if (target.matches("[data-group-leader]")) {
+      const grp = workspace.canvas.groups.find((g) => g.id === target.dataset.groupLeader);
+      if (!grp) return;
+      grp.groupLeaderId = target.value;
+      renderAll();
+      emitChange(false);
+      return;
+    }
+    if (target.matches("[data-group-visibility]")) {
+      const grp = workspace.canvas.groups.find((g) => g.id === target.dataset.groupVisibility);
+      if (!grp) return;
+      grp.visibilityMode = target.value;
+      renderInspector();
       emitChange(false);
       return;
     }
     if (target.matches("[data-group-rounds]")) {
       const grp = workspace.canvas.groups.find((g) => g.id === target.dataset.groupRounds);
       if (!grp) return;
-      grp.maxPeerRounds = clamp(Number(target.value) || 2, 1, 4);
+      grp.maxPeerRounds = clamp(Number(target.value) || 3, 1, 10);
       renderToolbarState();
       renderInspector();
       emitChange(false);
@@ -2658,7 +2838,9 @@ export function createInfiniteCanvas({
           height: Math.max(180, snap(rect.height)),
           botIds: [],
           peerChat: true,
-          maxPeerRounds: 2,
+          groupLeaderId: "",
+          visibilityMode: "leader-summary",
+          maxPeerRounds: 3,
         };
         workspace.canvas.groups.push(grp);
         recomputeGroupMembers();

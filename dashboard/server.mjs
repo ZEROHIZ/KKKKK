@@ -3,14 +3,23 @@
  * 核心职责：
  * 1. 提供控制台静态资源（index.html、styles.css、app.js、canvas.js）。
  * 2. 代理中台实时状态（/v1/state）、SSE 事件流（/v1/stream）、卡片/轮次/规则操作，且绝不向浏览器暴露任何明文密钥。
- * 3. 提供 CLI 扫描与 DSH Desktop 包装器生成、Bot 卡片与无限画布工作区编译、Bot/画布派活、事件与 Webhook 来源、飞书双向测试、长期授权记忆及中台启停日志接口。
+ * 3. 提供 CLI 扫描与 DSH Desktop 包装器/按需插件接口、Bot 卡片与无限画布工作区编译、Bot/画布派活、只读小组会议室触发与回放、多 CLI 模型探测、事件与 Webhook 来源、飞书双向测试与反向收消息派活、长期授权记忆及中台启停日志接口。
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDshWrapper, discoverClis } from "./lib/cli-discovery.mjs";
+import { createDshWrapper, discoverClis, listDshDesktopPlugins } from "./lib/cli-discovery.mjs";
+import {
+  getFeishuInboundStatus,
+  loadFeishuInboundConfig,
+  restartFeishuInbound,
+  saveFeishuInboundConfig,
+  startFeishuInbound,
+  startNewChiefSession,
+  stopFeishuInbound,
+} from "./lib/feishu-inbound.mjs";
 import {
   HOME,
   RULES_FILE,
@@ -24,7 +33,10 @@ import {
   getEventsMeta,
   getFeishuStatus,
   getFeishuTestStatus,
+  getMeeting,
+  getRestartRequiredStatus,
   hubFetch,
+  listMeetings,
   loadConfig,
   loadRulesObj,
   loadRulesRaw,
@@ -36,6 +48,7 @@ import {
   saveWebhookSecret,
   sendFeishuTestCard,
   setupFeishu,
+  startGroupMeeting,
   startHub,
   stopHub,
   updateAskFirst,
@@ -43,7 +56,7 @@ import {
   upsertSource,
   validateAndSaveRules,
 } from "./lib/hub.mjs";
-import { mergePresetRule, mergeTeamTemplate, probeAgyModels } from "./lib/probe.mjs";
+import { mergePresetRule, mergeTeamTemplate, probeAgyModels, probeCliModels } from "./lib/probe.mjs";
 import {
   compileAndApplyWorkspace,
   loadOrBootstrapWorkspace,
@@ -126,11 +139,13 @@ const server = createServer(async (req, res) => {
     if (method === "GET" && pathname === "/api/state") {
       const cfg = loadConfig();
       const result = await hubFetch("/v1/state");
+      const restartRequired = getRestartRequiredStatus();
       if (result.offline) {
         return sendJson(res, 200, {
           offline: true,
           hubUrl: cfg?.url || "http://127.0.0.1:3350",
           homeDir: HOME,
+          restartRequired: { needed: false, reasons: [] },
           error: result.data.error,
         });
       }
@@ -139,6 +154,7 @@ const server = createServer(async (req, res) => {
         offline: false,
         hubUrl: cfg?.url,
         homeDir: HOME,
+        restartRequired,
       });
     }
 
@@ -187,9 +203,33 @@ const server = createServer(async (req, res) => {
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
+    if (method === "GET" && pathname === "/api/clis/dsh-plugins") {
+      return sendJson(res, 200, listDshDesktopPlugins());
+    }
+
     if (method === "GET" && pathname === "/api/probe/agy") {
       const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("force") === "1";
       const result = await probeAgyModels({ force });
+      return sendJson(res, result.ok ? 200 : 500, result);
+    }
+
+    if (method === "GET" && pathname === "/api/probe/models") {
+      const preset = url.searchParams.get("preset") || "agy";
+      const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("force") === "1";
+      const result = await probeCliModels({ preset, force });
+      return sendJson(res, result.ok ? 200 : 500, result);
+    }
+
+    if (method === "POST" && pathname === "/api/probe/models") {
+      const body = await readJsonBody(req);
+      const result = await probeCliModels({
+        preset: body.preset || "agy",
+        command: body.command,
+        cwd: body.cwd,
+        force: Boolean(body.refresh),
+        proxyMode: body.proxyMode,
+        proxyUrl: body.proxyUrl,
+      });
       return sendJson(res, result.ok ? 200 : 500, result);
     }
 
@@ -276,12 +316,51 @@ const server = createServer(async (req, res) => {
     if (method === "POST" && pathname === "/api/feishu/setup") {
       const body = await readJsonBody(req);
       const result = await setupFeishu(body);
+      if (result.ok && loadFeishuInboundConfig().enabled) startFeishuInbound();
       return sendJson(res, result.ok ? 200 : 400, result);
     }
 
     if (method === "DELETE" && pathname === "/api/feishu") {
+      await stopFeishuInbound();
       const result = await removeFeishu({ autoRestart: true });
       return sendJson(res, result.ok ? 200 : 400, result);
+    }
+
+    if (method === "GET" && pathname === "/api/feishu/inbound") {
+      return sendJson(res, 200, getFeishuInboundStatus());
+    }
+
+    if (method === "PUT" && pathname === "/api/feishu/inbound") {
+      const body = await readJsonBody(req);
+      const prev = loadFeishuInboundConfig();
+      const next = saveFeishuInboundConfig(body);
+      if (prev.continuousChat !== next.continuousChat) {
+        compileAndApplyWorkspace();
+      }
+      await restartFeishuInbound();
+      return sendJson(res, 200, { ...getFeishuInboundStatus(), message: "飞书反向派任务配置已保存" });
+    }
+
+    if (method === "POST" && pathname === "/api/feishu/inbound/toggle") {
+      const body = await readJsonBody(req);
+      const current = loadFeishuInboundConfig();
+      const nextEnabled = body.enabled !== undefined ? Boolean(body.enabled) : !current.enabled;
+      saveFeishuInboundConfig({ enabled: nextEnabled });
+      await restartFeishuInbound();
+      return sendJson(res, 200, {
+        ...getFeishuInboundStatus(),
+        message: nextEnabled ? "已开启飞书反向派任务监听" : "已暂停飞书反向派任务监听",
+      });
+    }
+
+    if (method === "POST" && pathname === "/api/feishu/inbound/new-session") {
+      const result = startNewChiefSession();
+      if (!result.ok) return sendJson(res, 400, result);
+      return sendJson(res, 200, {
+        ...getFeishuInboundStatus(),
+        chatEpoch: result.chatEpoch,
+        message: result.message,
+      });
     }
 
     if (method === "POST" && pathname === "/api/feishu/test") {
@@ -318,6 +397,25 @@ const server = createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const list = Array.isArray(body) ? body : (body.askFirst ?? body.list);
       const result = updateAskFirst(list);
+      return sendJson(res, result.ok ? 200 : result.status || 400, result);
+    }
+
+    /* ==================== 只读小组会议室与纪要回放 ==================== */
+    if (method === "GET" && pathname === "/api/meetings") {
+      const limit = Number(url.searchParams.get("limit") || 30);
+      return sendJson(res, 200, { ok: true, meetings: listMeetings(limit) });
+    }
+
+    if (method === "POST" && pathname === "/api/meetings/start") {
+      const body = await readJsonBody(req);
+      const result = await startGroupMeeting(body);
+      return sendJson(res, result.ok ? 200 : result.status || 400, result);
+    }
+
+    const meetingMatch = /^\/api\/meetings\/([^/]+)$/.exec(pathname);
+    if (method === "GET" && meetingMatch) {
+      const id = decodeURIComponent(meetingMatch[1]);
+      const result = getMeeting(id);
       return sendJson(res, result.ok ? 200 : result.status || 400, result);
     }
 
@@ -398,4 +496,18 @@ const server = createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`Agent Autoloop 控制台已启动：http://${HOST}:${PORT}`);
   console.log(`数据目录：${HOME}`);
+  if (loadFeishuInboundConfig().enabled && loadConfig()?.channels?.feishu?.user) {
+    startFeishuInbound();
+  }
 });
+
+let shuttingDown = false;
+async function gracefulShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  await stopFeishuInbound().catch(() => {});
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500);
+}
+process.on("SIGINT", () => void gracefulShutdown());
+process.on("SIGTERM", () => void gracefulShutdown());

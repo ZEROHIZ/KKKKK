@@ -2,8 +2,8 @@
  * Agent Autoloop 本地 Web 控制台前端交互脚本（零外部依赖 ES Module）。
  * 核心职责：
  * 1. 管理 6 大功能页签：总览与派活、Bot 卡片工坊、无限画布团队、定时与事件中心、飞书与授权记忆、中台与日志。
- * 2. 维护 SSE 实时状态流、Workspace（Bot 卡片与画布拓扑）、本地 CLI 扫描与 DSH Desktop 包装器配置。
- * 3. 集成 /canvas.js 无限画布编排器，提供可视化 Cron 构建、Webhook 来源/密钥管理、飞书双向测试轮询与长期决策记忆。
+ * 2. 维护 SSE 实时状态流、Workspace（Bot 卡片与画布拓扑）、本地 CLI 扫描、DSH Desktop 包装器与按需插件多选配置。
+ * 3. 集成 /canvas.js 无限画布编排器（含只读小组会议室触发与会议纪要聊天回放），提供可视化 Cron 构建、Webhook 来源/密钥管理、飞书双向测试/反向长连接派活控制与长期决策记忆。
  */
 
 import { createInfiniteCanvas } from "/canvas.js";
@@ -32,10 +32,16 @@ let currentRules = null;
 let currentConfig = null;
 let currentWorkspace = normalizeWorkspace(null);
 let currentClis = null;
+let currentDshPlugins = null;
+let currentFeishuInbound = null;
 let currentEventsMeta = null;
-let currentProbe = null;
+const probeByPreset = {};
 let currentDecisions = [];
 let currentAskFirst = [];
+let currentMeetings = [];
+let activeMeetingTargetGroup = null;
+let selectedMeetingId = null;
+let meetingPollTimer = null;
 
 let canvasCtrl = null;
 let activeTab = "overview";
@@ -49,6 +55,7 @@ let editingSourceId = null;
 let secretTargetSourceId = null;
 let feishuTestTimer = null;
 let logTimer = null;
+let autoEventRulesExpanded = false;
 
 const $ = (id) => document.getElementById(id);
 
@@ -366,8 +373,232 @@ function initCanvas() {
       showToast(`已切换到主节点「${leaderId || ""}」派活模式`, "ok");
     },
     onInspectBot: (botId) => openBotDialog(botId),
+    onStartMeeting: (group) => openStartMeetingDialog(group),
+    onOpenMeetings: () => openMeetingReplayDialog(),
     onToast: showToast,
   });
+}
+
+/* ==================== 只读小组会议室与回放 ==================== */
+
+async function loadMeetings() {
+  try {
+    const res = await api("/api/meetings?limit=30");
+    currentMeetings = Array.isArray(res.meetings) ? res.meetings : [];
+    renderMeetingsSummary();
+    if ($("meetingReplayDialog").open) {
+      renderMeetingReplaySidebar();
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function renderMeetingsSummary() {
+  const el = $("meetingsSummaryList");
+  if (!el) return;
+  if (!currentMeetings.length) {
+    el.innerHTML = `<div class="empty">暂无只读小组会议记录（可在无限画布框选子 Agent 开启「组内互相沟通」后点「开会」）</div>`;
+    return;
+  }
+  el.innerHTML = currentMeetings
+    .slice(0, 6)
+    .map((m) => {
+      const statusBadge =
+        m.status === "running"
+          ? `<span class="badge accent">开会中</span>`
+          : `<span class="badge green">已散会 · ${m.roundsCount}轮</span>`;
+      const reportBadge = m.reportToMainLeader
+        ? `<span class="badge yellow">已上报 ${esc(m.reportTarget || "主节点")}</span>`
+        : m.status === "done"
+          ? `<span class="badge">组内闭环</span>`
+          : "";
+      return `
+        <div class="list-row">
+          <div class="row-main">
+            <div class="row-title">
+              ${statusBadge}
+              <strong>${esc(m.groupName)}</strong>
+              <span class="badge purple">组长：${esc(m.leaderName || m.leaderId)}</span>
+              ${reportBadge}
+              <span class="row-sub">${fmtTime(m.startedAt)}</span>
+            </div>
+            <div class="row-sub">议题：${esc(m.topic)}${m.finalConclusion ? ` · 结论：${esc(m.finalConclusion.slice(0, 100))}` : ""}</div>
+          </div>
+          <div class="actions">
+            <button type="button" class="small" data-meeting-replay="${esc(m.id)}">查看纪要回放</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function openStartMeetingDialog(group) {
+  activeMeetingTargetGroup = group;
+  const visName =
+    group.visibilityMode === "full-shared"
+      ? "全员原文"
+      : group.visibilityMode === "blind-only"
+        ? "仅组长可见"
+        : "摘要共享(推荐)";
+  $("startMeetingTitle").textContent = `召开只读会议：${group.name}`;
+  $("startMeetingMeta").innerHTML = `
+    小组 ID：<code>${esc(group.id)}</code> · 组长：<code>${esc(group.groupLeaderId || group.botIds?.[0] || "")}</code> · 成员数：${(group.botIds || []).length} 人<br />
+    讨论模式：<strong>首轮并行盲说</strong> + 第2轮起 <strong>${visName}</strong> · 上限 ${group.maxPeerRounds || 3} 轮（强制只读，整场仅占 1 跳）
+  `;
+  $("meetingTopicInput").value = "";
+  $("meetingDetailInput").value = "";
+  $("startMeetingDialog").showModal();
+}
+
+async function submitStartMeeting() {
+  if (!activeMeetingTargetGroup) return;
+  const topic = $("meetingTopicInput").value.trim();
+  const detail = $("meetingDetailInput").value.trim();
+  if (!topic) return showToast("请填写会议议题", "err");
+
+  $("btnSubmitStartMeeting").disabled = true;
+  try {
+    // 发起会议前确保画布最新小组配置已编译生效
+    await api("/api/workspace/compile", { method: "POST", body: "{}" });
+    const res = await api("/api/meetings/start", {
+      method: "POST",
+      body: JSON.stringify({ groupId: activeMeetingTargetGroup.id, topic, detail }),
+    });
+    showToast(`只读会议已发起（${res.eventType}），小组正在会议室讨论...`, "ok");
+    $("startMeetingDialog").close();
+    setTimeout(() => {
+      loadMeetings();
+      loadState();
+    }, 1000);
+  } catch (err) {
+    showToast(err.message, "err");
+  } finally {
+    $("btnSubmitStartMeeting").disabled = false;
+  }
+}
+
+function renderMeetingReplaySidebar() {
+  const listEl = $("meetingReplayList");
+  if (!currentMeetings.length) {
+    listEl.innerHTML = `<div class="empty">暂无会议记录</div>`;
+    $("meetingReplayDetail").innerHTML = `<div class="empty">请先在「无限画布团队」开启小组讨论并点击「开会」</div>`;
+    return;
+  }
+  if (!selectedMeetingId || !currentMeetings.some((m) => m.id === selectedMeetingId)) {
+    selectedMeetingId = currentMeetings[0].id;
+  }
+  listEl.innerHTML = currentMeetings
+    .map(
+      (m) => `
+    <button type="button" class="meeting-list-item ${m.id === selectedMeetingId ? "active" : ""}" data-pick-meeting="${esc(m.id)}">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+        <strong style="font-size:13px;">${esc(m.groupName)}</strong>
+        <span class="badge ${m.status === "running" ? "accent" : "green"}">${m.status === "running" ? "进行中" : `${m.roundsCount}轮`}</span>
+      </div>
+      <div class="row-sub" style="margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(m.topic)}</div>
+      <div class="row-sub" style="margin:0;font-size:11px;">${fmtTime(m.startedAt)}</div>
+    </button>
+  `,
+    )
+    .join("");
+  fetchAndRenderMeetingDetail(selectedMeetingId);
+}
+
+async function fetchAndRenderMeetingDetail(id) {
+  if (!id) return;
+  try {
+    const res = await api(`/api/meetings/${encodeURIComponent(id)}`);
+    const m = res.meeting;
+    if (!m) return;
+    const visText =
+      m.visibilityMode === "full-shared"
+        ? "全员原文"
+        : m.visibilityMode === "blind-only"
+          ? "仅组长可见"
+          : "组长摘要共享";
+    const roundsHtml = (m.rounds || [])
+      .map((r) => {
+        const speechesHtml = (r.speeches || [])
+          .map(
+            (s) => `
+          <div class="meeting-speech">
+            <div class="meeting-speech-head">
+              <span>${esc(s.botName)} (${esc(s.botId)})</span>
+              ${s.error ? `<span class="badge red">失败</span>` : `<span class="badge green">只读发言</span>`}
+            </div>
+            <div class="meeting-speech-body">${esc(s.error || s.text)}</div>
+          </div>
+        `,
+          )
+          .join("");
+        const dec = r.leaderDecision;
+        const leaderHtml = dec
+          ? `
+          <div class="meeting-leader-box">
+            <strong>组长中场裁决（${dec.action === "conclude" ? "散会收尾" : "继续下一轮"}）</strong>
+            ${dec.consensus ? `<div style="margin-top:4px;"><strong>共识：</strong>${esc(dec.consensus)}</div>` : ""}
+            ${dec.disagreements ? `<div style="margin-top:3px;"><strong>分歧：</strong>${esc(dec.disagreements)}</div>` : ""}
+            ${dec.followUpPrompt ? `<div style="margin-top:3px;"><strong>下轮追问：</strong>${esc(dec.followUpPrompt)}</div>` : ""}
+          </div>
+        `
+          : "";
+        return `
+          <div class="meeting-round-card">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong>第 ${r.round} 轮${r.round === 1 ? "（并行盲说 · 互不可见）" : ""}</strong>
+              <span class="row-sub">${esc(r.promptNote || "")}</span>
+            </div>
+            ${speechesHtml}
+            ${leaderHtml}
+          </div>
+        `;
+      })
+      .join("");
+
+    const finalHtml = m.finalConclusion
+      ? `
+      <div class="meeting-final-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <strong>最终会议纪要</strong>
+          <span class="badge ${m.reportToMainLeader ? "yellow" : "green"}">
+            ${m.reportToMainLeader ? `已上报主节点 (${esc(m.reportTarget || "Leader")})` : "组长决定组内闭环，未打扰主节点"}
+          </span>
+        </div>
+        <div style="white-space:pre-wrap;">${esc(m.finalConclusion)}</div>
+      </div>
+    `
+      : "";
+
+    $("meetingReplayDetail").innerHTML = `
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:15px;">${esc(m.groupName)}</strong>
+          <span class="badge purple">组长：${esc(m.leaderName)}</span>
+          <span class="badge">${visText}</span>
+          <span class="badge">${(m.rounds || []).length}/${m.maxRounds} 轮</span>
+        </div>
+        <div class="row-sub" style="margin-top:4px;">议题：${esc(m.topic)}</div>
+      </div>
+      ${roundsHtml || `<div class="empty">正在召集成员开会中，请稍候...</div>`}
+      ${finalHtml}
+    `;
+
+    clearTimeout(meetingPollTimer);
+    if (m.status === "running" && $("meetingReplayDialog").open) {
+      meetingPollTimer = setTimeout(() => fetchAndRenderMeetingDetail(id), 3000);
+    }
+  } catch (err) {
+    $("meetingReplayDetail").innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+  }
+}
+
+async function openMeetingReplayDialog(meetingId = null) {
+  if (meetingId) selectedMeetingId = meetingId;
+  await loadMeetings();
+  $("meetingReplayDialog").showModal();
+  renderMeetingReplaySidebar();
 }
 
 function switchTab(tab) {
@@ -383,6 +614,7 @@ function switchTab(tab) {
   if (tab === "overview") {
     loadWorkspace();
     loadState();
+    loadMeetings();
   } else if (tab === "bots") {
     loadWorkspace();
     loadRulesAndConfig();
@@ -399,6 +631,7 @@ function switchTab(tab) {
     loadEventsMeta();
   } else if (tab === "feishu") {
     loadFeishuStatus();
+    loadFeishuInbound();
     loadDecisions();
   } else if (tab === "logs") {
     loadLogs();
@@ -509,6 +742,12 @@ function renderState(s) {
   $("hubDot").className = `dot ${offline ? "offline" : "online"}`;
   $("hubAddr").textContent = offline ? `未连接 (${s.hubUrl || ""})` : `在线 · ${s.hubUrl || ""}`;
   $("offlineBanner").classList.toggle("hidden", !offline);
+  const restartNeed = Boolean(!offline && s.restartRequired?.needed);
+  $("restartBanner")?.classList.toggle("hidden", !restartNeed);
+  if (restartNeed && $("restartReasons")) {
+    const list = (s.restartRequired.reasons || []).join("、");
+    $("restartReasons").textContent = `以下改动需重启中台后生效：${list}（重启后自动清除）。`;
+  }
   $("btnStartHub").classList.toggle("hidden", !offline);
   $("btnTry").disabled = offline;
   $("btnDispatch").disabled = offline;
@@ -716,8 +955,11 @@ function renderCliDiscovery() {
   });
 
   if (dsh.detected) {
+    const dshTitle = dsh.dshHome
+      ? `${dsh.wrapperPath || "DSH Desktop"} · 数据目录：${dsh.dshHome}`
+      : dsh.wrapperPath || "DSH Desktop";
     badges.push(
-      `<span class="badge ${dsh.wrapperExists ? "green" : "yellow"}" title="${esc(dsh.wrapperPath || "DSH Desktop")}">
+      `<span class="badge ${dsh.wrapperExists ? "green" : "yellow"}" title="${esc(dshTitle)}">
         DSH Desktop ${dsh.wrapperExists ? "已配置包装器" : "待一键配置"}
       </span>`,
     );
@@ -734,16 +976,154 @@ function fillSelectWithOptions(selectEl, items, defaultLabel, currentValue = "")
   if (currentValue) selectEl.value = currentValue;
 }
 
+function parseBotCommandInput() {
+  const raw = $("botCommand")?.value.trim() || "";
+  if (!raw) return undefined;
+  try {
+    const parsed = raw.startsWith("[") ? JSON.parse(raw) : raw.split(/\s+/);
+    return Array.isArray(parsed) && parsed.length ? parsed.map(String) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function defaultEffortsForPreset(preset) {
+  if (preset === "dsh") {
+    return [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ];
+  }
+  if (preset === "claude") {
+    return [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "max", name: "Max" },
+    ];
+  }
+  if (preset === "codex" || preset === "agy") {
+    return [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "Extra High" },
+    ];
+  }
+  return [];
+}
+
 function refreshBotDialogOptions() {
-  const models = currentProbe?.models || [];
-  const efforts = currentProbe?.efforts || [
-    { value: "low", name: "Low" },
-    { value: "medium", name: "Medium" },
-    { value: "high", name: "High" },
-    { value: "xhigh", name: "Extra" },
-  ];
-  fillSelectWithOptions($("botModelSelect"), models, "-- 可选：从探测列表选 --", $("botModelInput").value);
-  fillSelectWithOptions($("botEffortSelect"), efforts, "-- 可选：选择思考深度 --", $("botEffortInput").value);
+  const preset = $("botPreset").value;
+  const probe = probeByPreset[preset] || null;
+  const modelSupported = probe ? probe.supported !== false : true;
+  const effortSupported = probe ? probe.supportsEffort !== false : true;
+
+  $("botModelSelect").disabled = !modelSupported;
+  $("botModelInput").disabled = !modelSupported;
+  $("btnDialogProbe").disabled = !modelSupported;
+  $("botEffortSelect").disabled = !effortSupported;
+  $("botEffortInput").disabled = !effortSupported;
+
+  if (!modelSupported) {
+    $("botModelInput").value = "";
+    $("botEffortInput").value = "";
+    $("botModelInput").placeholder = "该 CLI 不支持命令行指定模型，将沿用客户端配置";
+    $("botEffortInput").placeholder = "该 CLI 不支持命令行指定思考深度";
+    fillSelectWithOptions($("botModelSelect"), [], "-- 该 CLI 不支持命令行指定模型 --", "");
+    fillSelectWithOptions($("botEffortSelect"), [], "-- 不支持思考深度参数 --", "");
+  } else {
+    $("botModelInput").placeholder =
+      preset === "dsh" ? "留空沿用 DSH headless 默认，或填 provider/model" : "留空表示使用引擎默认模型";
+    $("botEffortInput").placeholder =
+      preset === "dsh" ? "如 low / medium / high，可留空" : "如 low / medium / high / xhigh，可留空";
+    const models = Array.isArray(probe?.models) ? probe.models : [];
+    const efforts = Array.isArray(probe?.efforts) && probe.efforts.length ? probe.efforts : defaultEffortsForPreset(preset);
+    const modelLabel = models.length
+      ? "-- 可选：从探测列表选 --"
+      : ["agy", "gemini", "opencode"].includes(preset)
+        ? "-- 点击右侧「探测」拉取该 CLI 模型 --"
+        : "-- 暂无预设，可留空或手填 --";
+    fillSelectWithOptions($("botModelSelect"), models, modelLabel, $("botModelInput").value);
+    fillSelectWithOptions(
+      $("botEffortSelect"),
+      efforts,
+      efforts.length ? "-- 可选：选择思考深度 --" : "-- 暂无预设，可留空或手填 --",
+      $("botEffortInput").value,
+    );
+  }
+
+  const hintEl = $("botModelHint");
+  if (hintEl) {
+    if (probe?.note) {
+      hintEl.textContent = probe.note;
+    } else if (preset === "dsh") {
+      hintEl.textContent = "正在读取 DSH Desktop 本地模型列表，点击「探测」可刷新；留空将沿用 DSH headless 默认模型。";
+    } else if (["agy", "gemini", "opencode"].includes(preset)) {
+      hintEl.textContent = `当前选择「${CLI_PRESET_MAP[preset]?.label || preset}」，点击「探测」将实时拉取该 CLI 自己的模型列表。`;
+    } else {
+      hintEl.textContent = "留空则使用该 CLI 的默认模型配置。";
+    }
+  }
+}
+
+async function probeModelsForPreset(preset, { force = false, silent = false } = {}) {
+  const targetPreset = preset || $("botPreset").value;
+  const info = CLI_PRESET_MAP[targetPreset] || CLI_PRESET_MAP.command;
+  const isAcp = info.use === "acp";
+  const command = isAcp ? parseBotCommandInput() : undefined;
+
+  $("btnDialogProbe").disabled = true;
+  if ($("botModelHint") && isAcp) {
+    $("botModelHint").textContent = `正在探测 ${info.label} 可用模型，请稍候...`;
+  }
+  try {
+    const res = await api("/api/probe/models", {
+      method: "POST",
+      body: JSON.stringify({
+        preset: targetPreset,
+        command,
+        cwd: $("botCwd")?.value.trim() || undefined,
+        proxyMode: $("botProxyMode")?.value || "inherit",
+        proxyUrl: $("botProxyUrl")?.value.trim() || undefined,
+        refresh: force,
+      }),
+    });
+    probeByPreset[targetPreset] = res;
+    if ($("botPreset").value === targetPreset) {
+      refreshBotDialogOptions();
+    }
+    if (!silent) {
+      if (res.supported === false) {
+        showToast(res.note || "该 CLI 不支持命令行指定模型", "ok");
+      } else if (res.ok) {
+        showToast(`${info.label} 模型列表已更新（${(res.models || []).length} 项）`, "ok");
+      } else {
+        showToast(res.error || "探测未返回模型列表", "err");
+      }
+    }
+  } catch (err) {
+    probeByPreset[targetPreset] = {
+      ok: false,
+      preset: targetPreset,
+      supported: true,
+      supportsEffort: true,
+      models: [],
+      efforts: defaultEffortsForPreset(targetPreset),
+      error: err.message,
+      note: `探测 ${info.label} 失败：${err.message}`,
+    };
+    if ($("botPreset").value === targetPreset) {
+      refreshBotDialogOptions();
+    }
+    if (!silent) showToast(err.message, "err");
+  } finally {
+    if ($("botPreset").value === targetPreset) {
+      const probe = probeByPreset[targetPreset];
+      $("btnDialogProbe").disabled = probe ? probe.supported === false : false;
+    }
+  }
 }
 
 async function probeAgy(force = false) {
@@ -751,8 +1131,16 @@ async function probeAgy(force = false) {
   $("btnProbeAgy").disabled = true;
   try {
     const res = await api(`/api/probe/agy${force ? "?refresh=1" : ""}`);
-    currentProbe = res;
-    refreshBotDialogOptions();
+    probeByPreset.agy = {
+      ...res,
+      preset: "agy",
+      supported: true,
+      supportsEffort: true,
+      note: `已从 agy acp 探测到 ${(res.models || []).length} 个模型${res.tier ? `（${res.tier}）` : ""}。`,
+    };
+    if ($("botDialog").open && $("botPreset").value === "agy") {
+      refreshBotDialogOptions();
+    }
     const tierText = res.tier ? ` · 账号档位：${res.tier}` : "";
     $("probeStatus").textContent = `已拉取 ${(res.models || []).length} 个模型、${(res.efforts || []).length} 档思考深度${tierText}`;
     showToast("Antigravity 模型列表探测成功", "ok");
@@ -794,6 +1182,8 @@ function renderBotGrid() {
           <span class="badge">${esc(cliLabel)}</span>
           ${bot.model ? `<span class="badge purple">${esc(bot.model)}</span>` : `<span class="badge">默认模型</span>`}
           ${bot.effort ? `<span class="badge">${esc(bot.effort)}</span>` : ""}
+          ${Array.isArray(bot.dshPlugins) && bot.dshPlugins.length ? `<span class="badge accent" title="${esc(bot.dshPlugins.join("、"))}">插件 ${bot.dshPlugins.length}个</span>` : ""}
+          ${bot.proxyMode === "direct" ? `<span class="badge green" title="强制直连（启动时清空代理环境变量）">直连</span>` : bot.proxyMode === "custom" ? `<span class="badge accent" title="独立代理：${esc(bot.proxyUrl || "")}">代理</span>` : ""}
           ${bot.access ? `<span class="badge green">权限 ${esc(bot.access)}</span>` : ""}
           ${bot.maxActive ? `<span class="badge">并发 ${esc(bot.maxActive)}</span>` : ""}
           ${bot.fallback ? `<span class="badge yellow">替补 → ${esc(bot.fallback)}</span>` : ""}
@@ -816,6 +1206,60 @@ function renderBotGrid() {
     .join("");
 }
 
+async function loadDshPlugins(force = false) {
+  if (currentDshPlugins && !force) return currentDshPlugins;
+  try {
+    const res = await api("/api/clis/dsh-plugins");
+    currentDshPlugins = Array.isArray(res.plugins) ? res.plugins : [];
+  } catch (err) {
+    currentDshPlugins = [];
+    if (force) showToast(`读取 DSH 插件失败：${err.message}`, "err");
+  }
+  return currentDshPlugins;
+}
+
+function getSelectedDshPlugins() {
+  return [...document.querySelectorAll("#botDshPluginsGrid input[type='checkbox']:checked")].map((el) => el.value);
+}
+
+function renderDshPluginsGrid(selectedIds = []) {
+  const grid = $("botDshPluginsGrid");
+  if (!grid) return;
+  const selected = new Set(Array.isArray(selectedIds) ? selectedIds : []);
+  const list = Array.isArray(currentDshPlugins) ? currentDshPlugins : [];
+  if (!list.length) {
+    grid.innerHTML = `<div class="row-sub" style="grid-column:1/-1;">未检测到已安装的 DSH 桌面端插件（可确认 E:\\缓存\\dsh-desktop\\harness 存在后点击「刷新列表」）。</div>`;
+    return;
+  }
+  grid.innerHTML = list
+    .map(
+      (p) => `
+    <label class="dsh-plugin-item" title="${esc(p.id)}">
+      <input type="checkbox" value="${esc(p.id)}" ${selected.has(p.id) ? "checked" : ""} />
+      <div class="dsh-plugin-meta">
+        <div class="dsh-plugin-title">
+          <span>${esc(p.title)}</span>
+          ${p.category === "recommended" ? `<span class="badge green">推荐</span>` : `<span class="badge">桌面</span>`}
+          ${p.version ? `<span class="row-sub" style="margin:0;">v${esc(p.version)}</span>` : ""}
+        </div>
+        <div class="dsh-plugin-desc">${esc(p.desc || p.id)}</div>
+      </div>
+    </label>`,
+    )
+    .join("");
+}
+
+function updateBotProxyUI() {
+  const mode = $("botProxyMode")?.value || "inherit";
+  const urlEl = $("botProxyUrl");
+  if (!urlEl) return;
+  const isCustom = mode === "custom";
+  urlEl.disabled = !isCustom;
+  if (isCustom && !urlEl.value.trim()) {
+    urlEl.value = "http://127.0.0.1:7890";
+  }
+}
+
 function applyBotPresetUI(resetCmd = false) {
   const preset = $("botPreset").value;
   const info = CLI_PRESET_MAP[preset] || CLI_PRESET_MAP.command;
@@ -824,8 +1268,11 @@ function applyBotPresetUI(resetCmd = false) {
 
   $("botCommandField").classList.toggle("hidden", !needsCmd);
   $("botProgramField").classList.toggle("hidden", !allowsProgram);
+  $("botDshPluginsField").classList.toggle("hidden", preset !== "dsh");
 
-  if (needsCmd && (resetCmd || !$("botCommand").value.trim())) {
+  if (needsCmd && resetCmd) {
+    $("botCommand").value = info.command?.length ? JSON.stringify(info.command) : "";
+  } else if (needsCmd && !$("botCommand").value.trim()) {
     $("botCommand").value = info.command?.length ? JSON.stringify(info.command) : "";
   }
   if (preset === "dsh" && (resetCmd || !$("botProgram").value.trim())) {
@@ -835,6 +1282,21 @@ function applyBotPresetUI(resetCmd = false) {
     }
   } else if (resetCmd && preset !== "dsh") {
     $("botProgram").value = "";
+  }
+
+  if (resetCmd) {
+    $("botModelInput").value = "";
+    $("botEffortInput").value = "";
+  }
+  refreshBotDialogOptions();
+  if (["dsh", "claude", "codex", "command"].includes(preset) && !probeByPreset[preset]) {
+    probeModelsForPreset(preset, { force: false, silent: true });
+  }
+  if (preset === "dsh") {
+    const keep = resetCmd ? [] : getSelectedDshPlugins();
+    loadDshPlugins(false).then(() => {
+      if ($("botPreset").value === "dsh") renderDshPluginsGrid(keep);
+    });
   }
 }
 
@@ -856,6 +1318,9 @@ function openBotDialog(botId = null, isClone = false) {
   $("botProgram").value = existing?.program || "";
   $("botModelInput").value = existing?.model || "";
   $("botEffortInput").value = existing?.effort || "";
+  $("botProxyMode").value = existing?.proxyMode || "inherit";
+  $("botProxyUrl").value = existing?.proxyUrl || "";
+  updateBotProxyUI();
   $("botCwd").value = existing?.cwd || getDefaultCwd();
   $("botAccess").value = existing?.access || "";
   $("botMaxActive").value = existing?.maxActive || "";
@@ -870,6 +1335,16 @@ function openBotDialog(botId = null, isClone = false) {
 
   applyBotPresetUI(!existing);
   refreshBotDialogOptions();
+  const activePreset = $("botPreset").value;
+  if (!probeByPreset[activePreset] && ["dsh", "claude", "codex", "command"].includes(activePreset)) {
+    probeModelsForPreset(activePreset, { force: false, silent: true });
+  }
+  if (activePreset === "dsh") {
+    const initialPlugs = Array.isArray(existing?.dshPlugins) ? existing.dshPlugins : [];
+    loadDshPlugins(false).then(() => {
+      if ($("botPreset").value === "dsh") renderDshPluginsGrid(initialPlugs);
+    });
+  }
   $("botDialog").showModal();
 }
 
@@ -919,9 +1394,26 @@ async function saveBotFromDialog() {
   const access = $("botAccess").value;
   const maxActive = Number($("botMaxActive").value);
   const fallback = $("botFallback").value;
+  const supportsModel = probeByPreset[preset]?.supported !== false;
+  const supportsEffort = probeByPreset[preset]?.supportsEffort !== false;
 
-  if (model) bot.model = model;
-  if (effort) bot.effort = effort;
+  if (supportsModel && model) bot.model = model;
+  if (supportsEffort && effort) bot.effort = effort;
+  if (preset === "dsh") {
+    const selectedPlugs = getSelectedDshPlugins();
+    if (selectedPlugs.length) bot.dshPlugins = selectedPlugs;
+  }
+  const proxyMode = $("botProxyMode").value || "inherit";
+  const proxyUrl = $("botProxyUrl").value.trim();
+  if (proxyMode === "direct") {
+    bot.proxyMode = "direct";
+  } else if (proxyMode === "custom") {
+    if (!/^(https?|socks5h?|socks4):\/\/[^\s]+$/i.test(proxyUrl)) {
+      return showToast("代理地址格式无效，请以 http:// 或 socks5:// 开头，例如 http://127.0.0.1:7890", "err");
+    }
+    bot.proxyMode = "custom";
+    bot.proxyUrl = proxyUrl;
+  }
   if (access) bot.access = access;
   if (Number.isInteger(maxActive) && maxActive > 0) bot.maxActive = maxActive;
   if (fallback && fallback !== id) bot.fallback = fallback;
@@ -1287,9 +1779,44 @@ async function saveSecretFromDialog() {
     showToast(res.message || "Secret 已安全写入 secrets.env", "ok");
     $("secretDialog").close();
     await loadEventsMeta();
+    await loadState();
   } catch (err) {
     showToast(err.message, "err");
   }
+}
+
+function renderEventRuleRow({ r, idx }, isCompiled) {
+  const whenText = `${r.when?.source || "?"} [${(r.when?.types || []).join(", ")}]`;
+  const live = (currentState?.lines || []).find((l) => l.name === r.name);
+  const paused = Boolean(live?.paused);
+  const encoded = encodeURIComponent(r.name);
+  return `
+    <div class="list-row">
+      <div class="row-main">
+        <div class="row-title">
+          <strong>${esc(r.name)}</strong>
+          ${isCompiled ? `<span class="badge">工作区自动生成</span>` : ""}
+          <span class="badge accent">交给 ${esc(r.to)}</span>
+          <span class="badge">${esc(whenText)}</span>
+          ${r.parallel ? `<span class="badge purple">并行 ${r.parallel}</span>` : ""}
+          ${r.resume ? `<span class="badge green">续接会话</span>` : ""}
+          ${r.emits ? `<span class="badge yellow">可派发 ${esc(r.emits.source)}</span>` : ""}
+        </div>
+        <div class="row-sub">
+          目录：<code>${esc(r.cwd)}</code> · 提示词：${esc((r.prompt || r.skill || "").slice(0, 90))}
+        </div>
+      </div>
+      <div class="actions">
+        <button class="small" data-rule-run="${encoded}">立即跑</button>
+        ${
+          paused
+            ? `<button class="small primary" data-rule-resume="${encoded}">恢复</button>`
+            : `<button class="small" data-rule-pause="${encoded}">暂停</button>`
+        }
+        <button class="small" data-rule-edit="${idx}">编辑</button>
+        <button class="small danger" data-rule-del="${idx}">删除</button>
+      </div>
+    </div>`;
 }
 
 function renderEventRulesList() {
@@ -1297,45 +1824,34 @@ function renderEventRulesList() {
   if (!container) return;
   const rules = currentRules?.rules || [];
   const eventEntries = rules.map((r, idx) => ({ r, idx })).filter(({ r }) => !r.when?.cron);
+  const customEntries = eventEntries.filter(({ r }) => !r.name.startsWith("bot:") && !r.name.startsWith("canvas:"));
+  const autoEntries = eventEntries.filter(({ r }) => r.name.startsWith("bot:") || r.name.startsWith("canvas:"));
 
-  container.innerHTML = eventEntries.length
-    ? eventEntries
-        .map(({ r, idx }) => {
-          const whenText = `${r.when?.source || "?"} [${(r.when?.types || []).join(", ")}]`;
-          const live = (currentState?.lines || []).find((l) => l.name === r.name);
-          const paused = Boolean(live?.paused);
-          const encoded = encodeURIComponent(r.name);
-          const isCompiled = r.name.startsWith("bot:") || r.name.startsWith("canvas:");
-          return `
-          <div class="list-row">
-            <div class="row-main">
-              <div class="row-title">
-                <strong>${esc(r.name)}</strong>
-                ${isCompiled ? `<span class="badge">工作区自动生成</span>` : ""}
-                <span class="badge accent">交给 ${esc(r.to)}</span>
-                <span class="badge">${esc(whenText)}</span>
-                ${r.parallel ? `<span class="badge purple">并行 ${r.parallel}</span>` : ""}
-                ${r.resume ? `<span class="badge green">续接会话</span>` : ""}
-                ${r.emits ? `<span class="badge yellow">可派发 ${esc(r.emits.source)}</span>` : ""}
-              </div>
-              <div class="row-sub">
-                目录：<code>${esc(r.cwd)}</code> · 提示词：${esc((r.prompt || r.skill || "").slice(0, 90))}
-              </div>
-            </div>
-            <div class="actions">
-              <button class="small" data-rule-run="${encoded}">立即跑</button>
-              ${
-                paused
-                  ? `<button class="small primary" data-rule-resume="${encoded}">恢复</button>`
-                  : `<button class="small" data-rule-pause="${encoded}">暂停</button>`
-              }
-              <button class="small" data-rule-edit="${idx}">编辑</button>
-              <button class="small danger" data-rule-del="${idx}">删除</button>
-            </div>
-          </div>`;
-        })
-        .join("")
-    : `<div class="empty">暂无事件触发规则，点击右上角「+ 新建事件规则」</div>`;
+  const customHtml = customEntries.length
+    ? customEntries.map((item) => renderEventRuleRow(item, false)).join("")
+    : `<div class="empty">暂无自定义业务事件规则；日常使用「Bot 卡片」与「无限画布」派活不需要手动建规则</div>`;
+
+  const autoHtml = autoEntries.length
+    ? `
+      <div class="auto-rules-box">
+        <div class="auto-rules-head">
+          <div>
+            <strong style="font-size:13px;">工作区自动生成的底层路由规则（${autoEntries.length} 条）</strong>
+            <div class="row-sub" style="margin-top:2px;">由 Bot 卡片与无限画布自动维护（平时无需手动改动，暂停某条线路可展开操作）</div>
+          </div>
+          <button type="button" class="small" data-toggle-auto-rules="1">
+            ${autoEventRulesExpanded ? "收起" : `展开查看 (${autoEntries.length})`}
+          </button>
+        </div>
+        ${
+          autoEventRulesExpanded
+            ? `<div style="margin-top:8px;border-top:1px solid rgba(48,54,61,0.6);padding-top:4px;">${autoEntries.map((item) => renderEventRuleRow(item, true)).join("")}</div>`
+            : ""
+        }
+      </div>`
+    : "";
+
+  container.innerHTML = `${customHtml}${autoHtml}`;
 }
 
 function toggleRuleWhenUI() {
@@ -1455,6 +1971,105 @@ async function loadFeishuStatus() {
     if (st.openId && !$("feishuOpenId").value) $("feishuOpenId").value = st.openId;
     $("btnUnbindFeishu").classList.toggle("hidden", !st.configured);
     $("btnTestFeishu").disabled = !st.configured;
+  } catch (err) {
+    showToast(err.message, "err");
+  }
+}
+
+function renderInboundTargetSelect(type, currentTargetId = "") {
+  const sel = $("inboundDefaultTarget");
+  if (!sel) return;
+  const targets = currentFeishuInbound?.targets || { leaders: [], bots: [] };
+  const list = type === "bot" ? targets.bots || [] : targets.leaders || [];
+  const defaultOpt =
+    type === "bot"
+      ? `<option value="">自动选择首个 Bot</option>`
+      : `<option value="">自动选择首个已编译画布主节点（无则退回首个 Bot）</option>`;
+  sel.innerHTML = [
+    defaultOpt,
+    ...list.map((t) => `<option value="${esc(t.id)}">${esc(t.name)} (${esc(t.id)})</option>`),
+  ].join("");
+  if (currentTargetId && list.some((t) => t.id === currentTargetId)) {
+    sel.value = currentTargetId;
+  }
+}
+
+function renderFeishuInbound(data) {
+  currentFeishuInbound = data;
+  const cfg = data?.config || {};
+  const st = data?.status || {};
+
+  const badge = $("feishuInboundBadge");
+  const sessionBadge = $("inboundSessionBadge");
+  const toggleBtn = $("btnToggleFeishuInbound");
+  if (sessionBadge) {
+    sessionBadge.textContent = `总控会话 #s${cfg.chatEpoch || 1}${cfg.continuousChat !== false ? " · 连续" : " · 单轮"}`;
+  }
+  if (badge) {
+    if (!data?.feishuBound) {
+      badge.textContent = "待绑定飞书";
+      badge.className = "badge";
+    } else if (!cfg.enabled) {
+      badge.textContent = "已暂停";
+      badge.className = "badge";
+    } else if (st.connected) {
+      badge.textContent = "长连接在线 · 可直接派活";
+      badge.className = "badge green";
+    } else if (st.running) {
+      badge.textContent = "正在连接飞书总线...";
+      badge.className = "badge yellow";
+    } else {
+      badge.textContent = "未连接";
+      badge.className = "badge red";
+    }
+  }
+  if (toggleBtn) {
+    toggleBtn.textContent = cfg.enabled ? "暂停监听" : "开启监听";
+    toggleBtn.disabled = !data?.feishuBound;
+  }
+
+  $("inboundDefaultType").value = cfg.defaultTargetType === "bot" ? "bot" : "canvas-leader";
+  renderInboundTargetSelect($("inboundDefaultType").value, cfg.defaultTargetId || "");
+  $("inboundAllowSenders").value = Array.isArray(cfg.allowSenders) ? cfg.allowSenders.join(", ") : "";
+  if ($("inboundContinuousChat")) $("inboundContinuousChat").checked = cfg.continuousChat !== false;
+  $("inboundAllowGroup").checked = Boolean(cfg.allowGroup);
+  $("inboundReplyAck").checked = cfg.replyAck !== false;
+
+  const statusParts = [];
+  if (st.pid) statusParts.push(`PID ${st.pid}`);
+  if (st.startedAt) statusParts.push(`启动于 ${fmtTime(st.startedAt)}`);
+  if (st.lastEventAt) statusParts.push(`最近收消息 ${fmtTime(st.lastEventAt)}`);
+  if (st.lastError) statusParts.push(`提示：${st.lastError}`);
+  $("feishuInboundStatusText").textContent = statusParts.join(" · ") || "当前未启动收消息进程";
+
+  const msgs = Array.isArray(data?.recentMessages) ? data.recentMessages : [];
+  $("feishuInboundMessages").innerHTML = msgs.length
+    ? msgs
+        .map((m) => {
+          const bClass =
+            m.status === "dispatched" ? "green" : m.status === "replied" ? "accent" : m.status === "error" ? "red" : "";
+          const bText =
+            m.status === "dispatched" ? "已派活" : m.status === "replied" ? "已回复" : m.status === "error" ? "失败" : "忽略";
+          return `
+          <div class="inbound-msg-row">
+            <div style="min-width:0;flex:1;">
+              <div><strong>${esc(m.text || "(空消息)")}</strong></div>
+              <div class="row-sub" style="margin-top:2px;">${esc(m.detail || "")}${m.target ? ` · 目标：<code>${esc(m.target)}</code>` : ""}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+              <span class="badge ${bClass}">${bText}</span>
+              <span class="row-sub" style="margin:0;">${fmtTime(m.at)}</span>
+            </div>
+          </div>`;
+        })
+        .join("")
+    : `<div class="empty">暂未收到飞书指令消息；配置好并在飞书向机器人发一句话即可测试（可先发 /help）。</div>`;
+}
+
+async function loadFeishuInbound() {
+  try {
+    const data = await api("/api/feishu/inbound");
+    renderFeishuInbound(data);
   } catch (err) {
     showToast(err.message, "err");
   }
@@ -1791,6 +2406,9 @@ function setupEventHandlers() {
       } catch (err) {
         showToast(err.message, "err");
       }
+    } else if (t.dataset.toggleAutoRules !== undefined) {
+      autoEventRulesExpanded = !autoEventRulesExpanded;
+      renderEventRulesList();
     } else if (t.dataset.ruleRun) {
       try {
         await api(`/api/rules/${t.dataset.ruleRun}/run`, { method: "POST", body: "{}" });
@@ -1859,6 +2477,11 @@ function setupEventHandlers() {
       } catch (err) {
         showToast(err.message, "err");
       }
+    } else if (t.dataset.meetingReplay) {
+      openMeetingReplayDialog(t.dataset.meetingReplay);
+    } else if (t.dataset.pickMeeting) {
+      selectedMeetingId = t.dataset.pickMeeting;
+      renderMeetingReplaySidebar();
     } else if (t.dataset.copy) {
       navigator.clipboard?.writeText(t.dataset.copy);
       showToast("已复制到剪贴板", "ok");
@@ -1893,6 +2516,7 @@ function setupEventHandlers() {
   };
   $("btnStartHub").onclick = () => hubAction("start", "启动中台");
   $("btnBannerStart").onclick = () => hubAction("start", "启动中台");
+  $("btnBannerRestart").onclick = () => hubAction("restart", "重启中台");
   $("btnLogStart").onclick = () => hubAction("start", "启动中台");
   $("btnLogRestart").onclick = () => hubAction("restart", "重启中台");
   $("btnLogStop").onclick = () => hubAction("stop", "停止中台");
@@ -1911,10 +2535,11 @@ function setupEventHandlers() {
   // Bot 工坊
   $("btnScanClis").onclick = () => loadClis(true);
   $("btnProbeAgy").onclick = () => probeAgy(true);
-  $("btnDialogProbe").onclick = () => probeAgy(true);
+  $("btnDialogProbe").onclick = () => probeModelsForPreset($("botPreset").value, { force: true, silent: false });
   $("btnNewBot").onclick = () => openBotDialog(null, false);
   $("btnCloseBotDialog").onclick = () => $("botDialog").close();
   $("botPreset").onchange = () => applyBotPresetUI(true);
+  $("botProxyMode").onchange = updateBotProxyUI;
   $("botModelSelect").onchange = () => {
     if ($("botModelSelect").value) $("botModelInput").value = $("botModelSelect").value;
   };
@@ -1944,6 +2569,7 @@ function setupEventHandlers() {
       });
       showToast(res.message || "全局并发数已保存", "ok");
       await loadRulesAndConfig();
+      await loadState();
     } catch (err) {
       showToast(err.message, "err");
     }
@@ -2075,6 +2701,70 @@ function setupEventHandlers() {
 
   $("btnTestFeishu").onclick = runFeishuTestCard;
 
+  $("btnDshPluginsPreset").onclick = () => {
+    renderDshPluginsGrid(["dsh-mnemon", "dsh-agent-persona", "dsh-thinking-language", "cc-safety-net"]);
+  };
+  $("btnDshPluginsClear").onclick = () => {
+    renderDshPluginsGrid([]);
+  };
+  $("btnDshPluginsRefresh").onclick = async () => {
+    const keep = getSelectedDshPlugins();
+    await loadDshPlugins(true);
+    renderDshPluginsGrid(keep);
+  };
+
+  $("btnRefreshFeishuInbound").onclick = loadFeishuInbound;
+  $("btnNewFeishuSession").onclick = async () => {
+    $("btnNewFeishuSession").disabled = true;
+    try {
+      const res = await api("/api/feishu/inbound/new-session", { method: "POST", body: "{}" });
+      renderFeishuInbound(res);
+      await loadRulesAndConfig();
+      showToast(res.message || "已开启总控新会话", "ok");
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      $("btnNewFeishuSession").disabled = false;
+    }
+  };
+  $("inboundDefaultType").onchange = () => {
+    renderInboundTargetSelect($("inboundDefaultType").value, "");
+  };
+  $("btnToggleFeishuInbound").onclick = async () => {
+    $("btnToggleFeishuInbound").disabled = true;
+    try {
+      const res = await api("/api/feishu/inbound/toggle", { method: "POST", body: "{}" });
+      renderFeishuInbound(res);
+      showToast(res.message || "飞书监听状态已更新", "ok");
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      $("btnToggleFeishuInbound").disabled = false;
+    }
+  };
+  $("btnSaveFeishuInbound").onclick = async () => {
+    $("btnSaveFeishuInbound").disabled = true;
+    try {
+      const res = await api("/api/feishu/inbound", {
+        method: "PUT",
+        body: JSON.stringify({
+          defaultTargetType: $("inboundDefaultType").value,
+          defaultTargetId: $("inboundDefaultTarget").value,
+          allowSenders: $("inboundAllowSenders").value,
+          continuousChat: Boolean($("inboundContinuousChat")?.checked),
+          allowGroup: $("inboundAllowGroup").checked,
+          replyAck: $("inboundReplyAck").checked,
+        }),
+      });
+      renderFeishuInbound(res);
+      showToast(res.message || "飞书反向派任务配置已保存", "ok");
+    } catch (err) {
+      showToast(err.message, "err");
+    } finally {
+      $("btnSaveFeishuInbound").disabled = false;
+    }
+  };
+
   $("btnRefreshDecisions").onclick = loadDecisions;
   $("btnAddAskFirst").onclick = () => {
     const val = $("askFirstInput").value.trim();
@@ -2113,8 +2803,17 @@ function setupEventHandlers() {
     }
   };
 
-  // 日志与详情弹窗
+  // 日志、会议与详情弹窗
   $("btnCloseWhy").onclick = () => $("whyDialog").close();
+  $("btnRefreshMeetings").onclick = loadMeetings;
+  $("btnOpenMeetingsModal").onclick = () => openMeetingReplayDialog();
+  $("btnCloseStartMeeting").onclick = () => $("startMeetingDialog").close();
+  $("btnSubmitStartMeeting").onclick = submitStartMeeting;
+  $("btnCloseMeetingReplay").onclick = () => {
+    clearTimeout(meetingPollTimer);
+    $("meetingReplayDialog").close();
+  };
+  $("btnReplayRefresh").onclick = () => loadMeetings();
   $("btnRefreshLogs").onclick = loadLogs;
   logTimer = setInterval(() => {
     if (!$("view-logs").classList.contains("hidden") && $("logAutoRefresh").checked) {
@@ -2124,7 +2823,7 @@ function setupEventHandlers() {
 }
 
 setupEventHandlers();
-Promise.all([loadRulesAndConfig(), loadWorkspace(), loadClis(false)]).then(() => {
+Promise.all([loadRulesAndConfig(), loadWorkspace(), loadClis(false), loadMeetings()]).then(() => {
   populateDispatchControls();
 });
 loadState();

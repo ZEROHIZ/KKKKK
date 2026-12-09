@@ -44,6 +44,14 @@
       <button id="btnBannerStart" class="primary">立即启动中台</button>
     </div>
 
+    <div id="restartBanner" class="banner warn hidden">
+      <div>
+        <strong>配置已更新，需要重启中台使改动生效</strong>
+        <div id="restartReasons" class="row-sub"></div>
+      </div>
+      <button id="btnBannerRestart" class="accent">立即重启中台</button>
+    </div>
+
     <!-- 1. 总览与派活 -->
     <section id="view-overview">
       <div class="section">
@@ -154,6 +162,17 @@
       <div id="recentCardsSection" class="section hidden">
         <div class="section-title"><span>最近的卡片记录</span></div>
         <div id="recentCardsList"></div>
+      </div>
+
+      <div id="meetingsSection" class="section">
+        <div class="section-title">
+          <span>只读小组会议室记录</span>
+          <div class="actions">
+            <button id="btnRefreshMeetings" class="small">刷新会议</button>
+            <button id="btnOpenMeetingsModal" class="small accent">打开回放大厅</button>
+          </div>
+        </div>
+        <div id="meetingsSummaryList"><div class="empty">暂无只读小组会议记录</div></div>
       </div>
     </section>
 
@@ -366,6 +385,71 @@
         </div>
       </div>
 
+      <!-- 飞书长连接反向派任务 -->
+      <div class="section">
+        <div class="section-title">
+          <span>飞书反向派任务（长连接收消息 → 自动派活）</span>
+          <div class="actions">
+            <span id="inboundSessionBadge" class="badge accent">会话 #s1</span>
+            <span id="feishuInboundBadge" class="badge">未启动</span>
+            <button id="btnNewFeishuSession" class="small">开启新会话 (/new)</button>
+            <button id="btnToggleFeishuInbound" class="small">开启监听</button>
+            <button id="btnRefreshFeishuInbound" class="small">刷新</button>
+          </div>
+        </div>
+
+        <div class="help-box" style="margin-bottom:12px;">
+          <div>
+            <strong>工作方式</strong>：后台自动复用 <code>lark-cli</code> 共享长连接订阅 <code>im.message.receive_v1</code>（无需公网域名），收到你发送的消息后自动派发给对应 Agent 并回复回执。
+          </div>
+          <div style="margin-top:4px;">
+            <strong>快捷指令</strong>：<code>直接发文字</code>（交由默认路由）· <code>/new</code>（开启总控新会话）· <code>@Bot标识 任务</code> 或 <code>/bot Bot标识 任务</code> · <code>/team 任务</code> · <code>/meeting 小组 议题</code> · <code>/status</code> · <code>/help</code>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label>默认派发给（未写 @Bot 或 /指令 时）</label>
+            <select id="inboundDefaultType">
+              <option value="canvas-leader">画布团队主节点（Leader，推荐）</option>
+              <option value="bot">指定单个 Bot 卡片</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>指定目标（可留空自动选首个）</label>
+            <select id="inboundDefaultTarget"></select>
+          </div>
+          <div class="field">
+            <label>白名单发送者 open_id（逗号/换行分隔）</label>
+            <input id="inboundAllowSenders" type="text" placeholder="留空默认仅限当前绑定的飞书 Open ID" />
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-top:4px;">
+          <div style="display:flex;gap:16px;flex-wrap:wrap;">
+            <label class="check-row" style="margin:0;">
+              <input id="inboundContinuousChat" type="checkbox" checked />
+              <span>总控连续对话（记住前文并在同会话验收下级汇报，发 /new 切新会话）</span>
+            </label>
+            <label class="check-row" style="margin:0;">
+              <input id="inboundAllowGroup" type="checkbox" />
+              <span>允许在群聊中触发（需 @ 机器人或 / 指令开头）</span>
+            </label>
+            <label class="check-row" style="margin:0;">
+              <input id="inboundReplyAck" type="checkbox" checked />
+              <span>收到指令后在飞书回复确认回执</span>
+            </label>
+          </div>
+          <button id="btnSaveFeishuInbound" class="primary small">保存飞书收消息设置</button>
+        </div>
+
+        <div id="feishuInboundStatusText" class="row-sub" style="margin-top:8px;">正在读取监听状态...</div>
+        <div style="margin-top:12px;">
+          <div class="row-sub" style="font-weight:600;margin-bottom:4px;">最近收到的飞书指令（最新 30 条）</div>
+          <div id="feishuInboundMessages"></div>
+        </div>
+      </div>
+
       <!-- 授权记忆与先问清单 -->
       <div class="section">
         <div class="section-title">
@@ -522,6 +606,35 @@
       <div class="field">
         <label>额度用完时替补 Bot（fallback，可选）</label>
         <select id="botFallback"></select>
+      </div>
+    </div>
+    <div id="botModelHint" class="row-sub" style="margin-top:-2px;margin-bottom:8px;"></div>
+
+    <div id="botDshPluginsField" class="field hidden">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <label style="margin:0;">按需加载 DSH 桌面端插件（不影响全局 headless 默认）</label>
+        <div class="actions">
+          <button id="btnDshPluginsPreset" type="button" class="small">推荐组合（记忆+人设+安全网）</button>
+          <button id="btnDshPluginsClear" type="button" class="small">全不选</button>
+          <button id="btnDshPluginsRefresh" type="button" class="small">刷新列表</button>
+        </div>
+      </div>
+      <div id="botDshPluginsGrid" class="dsh-plugins-grid"></div>
+      <div class="row-sub">仅加载勾选插件（通过轻量隔离 profile 复用本地依赖，不复制 node_modules 体积）；未勾选保持纯净 headless。</div>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label>网络代理（仅对当前 Bot 生效，不影响系统与其它 Bot）</label>
+        <select id="botProxyMode">
+          <option value="inherit">跟随系统默认</option>
+          <option value="direct">强制直连（关闭代理，适合 DSH 等国内 CLI）</option>
+          <option value="custom">使用指定代理</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>代理地址（选「使用指定代理」时生效）</label>
+        <input id="botProxyUrl" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:7891" disabled />
       </div>
     </div>
 
@@ -756,6 +869,43 @@
     </div>
     <div class="actions" style="justify-content:flex-end; margin-top:12px;">
       <button id="btnSaveSecret" class="primary">安全保存 Secret</button>
+    </div>
+  </dialog>
+
+  <!-- 召开只读小组会议弹窗 -->
+  <dialog id="startMeetingDialog">
+    <div class="section-title">
+      <span id="startMeetingTitle">召开只读小组会议</span>
+      <button id="btnCloseStartMeeting" class="small">关闭</button>
+    </div>
+    <div id="startMeetingMeta" class="help-box"></div>
+    <div class="field">
+      <label>会议议题（必填）</label>
+      <input id="meetingTopicInput" type="text" placeholder="例如 评审用户认证模块的并发安全与边界测试用例" />
+    </div>
+    <div class="field">
+      <label>背景资料 / 讨论要求（可选）</label>
+      <textarea id="meetingDetailInput" rows="4" placeholder="写明需要小组重点检查的文件、约束或决策问题（讨论期间所有成员强制只读不改文件）..."></textarea>
+    </div>
+    <div class="actions" style="justify-content:flex-end; margin-top:10px;">
+      <button id="btnSubmitStartMeeting" class="primary">立即召开只读会议（占 1 跳）</button>
+    </div>
+  </dialog>
+
+  <!-- 会议记录与聊天回放弹窗 -->
+  <dialog id="meetingReplayDialog" class="dialog-wide">
+    <div class="section-title">
+      <span>只读小组会议室 · 讨论回放</span>
+      <div class="actions">
+        <button id="btnReplayRefresh" class="small">刷新记录</button>
+        <button id="btnCloseMeetingReplay" class="small">关闭</button>
+      </div>
+    </div>
+    <div class="meeting-layout">
+      <div id="meetingReplayList" class="meeting-sidebar"></div>
+      <div id="meetingReplayDetail" class="meeting-detail">
+        <div class="empty">请从左侧选择一场会议查看详细发言记录</div>
+      </div>
     </div>
   </dialog>
 

@@ -1,19 +1,55 @@
 /**
- * Antigravity ACP 模型探测与模板生成模块。
+ * 多 CLI 引擎模型探测与模板生成模块。
  * 核心职责：
- * 1. 通过 `agy acp` 协议握手探测当前账号可用的模型列表（model）和思考深度（thought_level），带 5 分钟缓存。
+ * 1. 按 CLI 预设隔离探测可用模型与思考深度（ACP 引擎如 agy/gemini/opencode 走通用 ACP 握手并按命令分别缓存；claude/codex 读取本机配置及内置常用模型；dsh 从本机 DSH_HOME 只读读取已启用渠道与本地配置模型；command 明确支持手动填写）。
  * 2. 提供一键合并「主从多 Agent 协作团队」模板到 rules.json 的逻辑（保留已有规则，不覆盖）。
  * 3. 提供常用规则模板（每日早报、定时巡检）的安全合入。
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { buildProxyEnv } from "./bot-env-runner.mjs";
+import { detectDshHome } from "./cli-discovery.mjs";
 import { HOME, REPO_ROOT } from "./hub.mjs";
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
-let cachedProbe = null;
-let cachedAt = 0;
+const acpCache = new Map();
+const POWERSHELL = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+
+function resolveSpawnArgv(argv) {
+  if (process.platform !== "win32") return [argv[0], argv.slice(1)];
+  let program = String(argv[0] || "");
+  if (program && !/[\\/]/.test(program)) {
+    const exts = [".exe", ".com", ".cmd", ".bat", ".ps1"];
+    for (const entry of (process.env.PATH || "").split(";")) {
+      const dir = entry.trim().replace(/^"(.*)"$/, "$1");
+      if (!dir) continue;
+      for (const ext of exts) {
+        const candidate = join(dir, program.toLowerCase().endsWith(ext) ? program : `${program}${ext}`);
+        if (existsSync(candidate)) {
+          program = candidate;
+          break;
+        }
+      }
+      if (/[\\/]/.test(program)) break;
+    }
+  }
+  if (/\.cmd$/i.test(program) && existsSync(program)) {
+    const shim = readFileSync(program, "utf8");
+    const entry = /"%(?:dp0%|~dp0)\\?([^"\r\n]+\.(?:[cm]?js|exe))"\s+%\*/i.exec(shim);
+    if (entry) {
+      if (/\.exe$/i.test(entry[1])) return [resolve(dirname(program), entry[1]), argv.slice(1)];
+      const adjNode = join(dirname(program), "node.exe");
+      return [existsSync(adjNode) ? adjNode : process.execPath, [resolve(dirname(program), entry[1]), ...argv.slice(1)]];
+    }
+  }
+  if (/\.ps1$/i.test(program)) {
+    return [POWERSHELL, ["-NoLogo", "-NoProfile", "-NonInteractive", "-File", program, ...argv.slice(1)]];
+  }
+  return [program, argv.slice(1)];
+}
 
 function extractProbeResult(result) {
   const configOptions = Array.isArray(result?.configOptions) ? result.configOptions : [];
@@ -46,23 +82,32 @@ function extractProbeResult(result) {
   };
 }
 
-export async function probeAgyModels({ cwd, force = false } = {}) {
-  if (!force && cachedProbe && Date.now() - cachedAt < CACHE_TTL_MS) {
-    return { ok: true, cached: true, ...cachedProbe };
+export async function probeAcpModels(
+  commandArgv = ["agy", "acp"],
+  { cwd, force = false, proxyMode = "inherit", proxyUrl = "" } = {},
+) {
+  const argv = Array.isArray(commandArgv) && commandArgv.length ? commandArgv.map(String) : ["agy", "acp"];
+  const cacheKey = JSON.stringify({ argv, proxyMode: proxyMode || "inherit", proxyUrl: proxyUrl || "" });
+  const hit = acpCache.get(cacheKey);
+  if (!force && hit && Date.now() - hit.at < CACHE_TTL_MS) {
+    return { ok: true, cached: true, ...hit.data };
   }
 
   const workDir = cwd && existsSync(cwd) ? cwd : existsSync(join(HOME, "try")) ? join(HOME, "try") : REPO_ROOT;
+  const [prog, args] = resolveSpawnArgv(argv);
+  const childEnv = buildProxyEnv(process.env, proxyMode, proxyUrl);
 
   return await new Promise((resolveProbe) => {
     let child;
     try {
-      child = spawn("agy", ["acp"], {
+      child = spawn(prog, args, {
         cwd: workDir,
+        env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
       });
     } catch (err) {
-      resolveProbe({ ok: false, error: `启动 agy acp 失败：${err.message}` });
+      resolveProbe({ ok: false, error: `启动 ${argv.join(" ")} 失败：${err.message}` });
       return;
     }
 
@@ -82,7 +127,7 @@ export async function probeAgyModels({ cwd, force = false } = {}) {
     };
 
     const timer = setTimeout(() => {
-      finish({ ok: false, error: `探测 agy acp 超时（15 秒）${stderr ? `：${stderr.trim()}` : ""}` });
+      finish({ ok: false, error: `探测 ${argv.join(" ")} 超时（15 秒）${stderr ? `：${stderr.trim()}` : ""}` });
     }, 15000);
 
     const send = (obj) => {
@@ -91,12 +136,12 @@ export async function probeAgyModels({ cwd, force = false } = {}) {
     };
 
     child.on("error", (err) => {
-      finish({ ok: false, error: `无法运行 agy acp：${err.message}` });
+      finish({ ok: false, error: `无法运行 ${argv.join(" ")}：${err.message}` });
     });
 
     child.on("exit", (code) => {
       if (!settled) {
-        finish({ ok: false, error: `agy acp 提前退出（码 ${code}）${stderr ? `：${stderr.trim()}` : ""}` });
+        finish({ ok: false, error: `${argv.join(" ")} 提前退出（码 ${code}）${stderr ? `：${stderr.trim()}` : ""}` });
       }
     });
 
@@ -128,8 +173,7 @@ export async function probeAgyModels({ cwd, force = false } = {}) {
             return;
           }
           const parsed = extractProbeResult(msg.result);
-          cachedProbe = parsed;
-          cachedAt = Date.now();
+          acpCache.set(cacheKey, { data: parsed, at: Date.now() });
           finish({ ok: true, cached: false, ...parsed });
           return;
         }
@@ -146,6 +190,498 @@ export async function probeAgyModels({ cwd, force = false } = {}) {
       },
     });
   });
+}
+
+export async function probeAgyModels({ cwd, force = false } = {}) {
+  return await probeAcpModels(["agy", "acp"], { cwd, force });
+}
+
+function dedupeModelOptions(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    if (!item?.value || seen.has(item.value)) continue;
+    seen.add(item.value);
+    out.push(item);
+  }
+  return out;
+}
+
+function readClaudeLocalModel() {
+  const file = join(homedir(), ".claude", "settings.json");
+  if (!existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, "utf8"));
+    return typeof raw?.model === "string" && raw.model.trim() ? raw.model.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function readCodexLocalDefaults() {
+  const file = join(homedir(), ".codex", "config.toml");
+  if (!existsSync(file)) return { model: null, effort: null };
+  try {
+    const lines = readFileSync(file, "utf8").split(/\r?\n/);
+    let model = null;
+    let effort = null;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break;
+      const mMatch = /^model\s*=\s*["']([^"']+)["']/.exec(trimmed);
+      if (mMatch) model = mMatch[1].trim();
+      const eMatch = /^model_reasoning_effort\s*=\s*["']([^"']+)["']/.exec(trimmed);
+      if (eMatch) effort = eMatch[1].trim();
+    }
+    return { model, effort };
+  } catch {
+    return { model: null, effort: null };
+  }
+}
+
+const ACP_DEFAULT_COMMANDS = {
+  agy: ["agy", "acp"],
+  gemini: ["gemini", "--acp"],
+  opencode: ["opencode", "acp"],
+};
+
+const DSH_PROVIDER_ARRAYS = {
+  trae: "TRAE_FALLBACK_MODELS",
+  minimax: "MINIMAX_FALLBACK_MODELS",
+  qodercn: "QODER_CN_FALLBACK_MODELS",
+  qoder: "QODER_FALLBACK_MODELS",
+  opencode: "OPENCODE_FALLBACK_MODELS",
+  cline: "CLINE_FALLBACK_MODELS",
+  loomy: "LOOMY_FALLBACK_MODELS",
+  raccoon: "RACCOON_FALLBACK_MODELS",
+  zcode: "ZCODE_FALLBACK_MODELS",
+  gemini: "GEMINI_FALLBACK_MODELS",
+};
+
+function stripYamlScalar(raw) {
+  const noComment = String(raw || "").replace(/\s+#.*$/, "").trim();
+  if ((noComment.startsWith('"') && noComment.endsWith('"')) || (noComment.startsWith("'") && noComment.endsWith("'"))) {
+    return noComment.slice(1, -1).trim();
+  }
+  return noComment;
+}
+
+/** 仅提取 cordis.patch.yml 中 agent-default-model 的默认模型信息，绝不读取任何凭据或密钥。 */
+function readCordisDefaultModel(yamlPath) {
+  if (!existsSync(yamlPath)) return null;
+  try {
+    const lines = readFileSync(yamlPath, "utf8").split(/\r?\n/);
+    let inBlock = false;
+    const out = { provider: "", model: "", effort: "" };
+    for (const line of lines) {
+      if (!inBlock) {
+        if (/^-\s+id:\s*["']?agent-default-model["']?\s*(?:#.*)?$/.test(line.trim())) {
+          inBlock = true;
+        }
+        continue;
+      }
+      if (/^-\s+/.test(line)) break;
+      const pMatch = /^\s*provider:\s*(.+)$/.exec(line);
+      if (pMatch) out.provider = stripYamlScalar(pMatch[1]);
+      const mMatch = /^\s*model:\s*(.+)$/.exec(line);
+      if (mMatch) out.model = stripYamlScalar(mMatch[1]);
+      const eMatch = /^\s*reasoningEffort:\s*(.+)$/.exec(line);
+      if (eMatch) out.effort = stripYamlScalar(eMatch[1]);
+    }
+    if (!out.model) return null;
+    const value = out.provider ? `${out.provider}/${out.model}` : out.model;
+    return { ...out, value };
+  } catch {
+    return null;
+  }
+}
+
+function decodeJsQuotedLiteral(quote, rawInner) {
+  if (quote === '"') {
+    try {
+      const normalized = rawInner.replace(/\\x([0-9a-fA-F]{2})/g, "\\u00$1");
+      return JSON.parse(`"${normalized}"`);
+    } catch {
+      return rawInner;
+    }
+  }
+  return rawInner;
+}
+
+function stripJsCommentsPreserveStrings(src) {
+  let out = "";
+  let inQuote = "";
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (inQuote) {
+      out += ch;
+      if (ch === "\\" && i + 1 < src.length) {
+        out += next;
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = "";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inQuote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < src.length && src[i] !== "\n") i++;
+      out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** 纯静态只读解析 pack.js 中各 *_FALLBACK_MODELS 数组，支持对象条目与元组条目。 */
+function extractPackModels(packSource, varName) {
+  const marker = `var ${varName}`;
+  const startVar = packSource.indexOf(marker);
+  if (startVar < 0) return [];
+  const openIdx = packSource.indexOf("[", startVar + marker.length);
+  if (openIdx < 0) return [];
+
+  let depth = 0;
+  let inQuote = "";
+  let endIdx = -1;
+  for (let i = openIdx; i < packSource.length; i++) {
+    const ch = packSource[i];
+    const next = packSource[i + 1];
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < packSource.length) {
+        i++;
+      } else if (ch === inQuote) {
+        inQuote = "";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      while (i < packSource.length && packSource[i] !== "\n") i++;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < packSource.length && !(packSource[i] === "*" && packSource[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+  if (endIdx < 0) return [];
+
+  const body = stripJsCommentsPreserveStrings(packSource.slice(openIdx + 1, endIdx));
+  const results = [];
+
+  // 提取顶层对象字面量 { ... } 或元组字面量 [ ... ]
+  let bDepth = 0;
+  let cDepth = 0;
+  let q = "";
+  let itemStart = -1;
+  let itemKind = "";
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < body.length) i++;
+      else if (ch === q) q = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      q = ch;
+      continue;
+    }
+    if (ch === "{") {
+      if (bDepth === 0 && cDepth === 0) {
+        itemStart = i;
+        itemKind = "obj";
+      }
+      bDepth++;
+    } else if (ch === "}") {
+      bDepth--;
+      if (bDepth === 0 && cDepth === 0 && itemKind === "obj" && itemStart >= 0) {
+        const block = body.slice(itemStart, i + 1);
+        itemStart = -1;
+        itemKind = "";
+        if (/\bisHidden\s*:\s*true\b/.test(block)) continue;
+        const idM = /\bid\s*:\s*(["'])((?:\\.|(?!\1).)*)\1/.exec(block);
+        if (!idM) continue;
+        const id = decodeJsQuotedLiteral(idM[1], idM[2]).trim();
+        if (!id) continue;
+        const nameM = /\bname\s*:\s*(["'])((?:\\.|(?!\1).)*)\1/.exec(block);
+        const name = nameM ? decodeJsQuotedLiteral(nameM[1], nameM[2]).trim() : id;
+        results.push({ id, name: name || id });
+      }
+    } else if (ch === "[") {
+      if (bDepth === 0 && cDepth === 0) {
+        itemStart = i;
+        itemKind = "arr";
+      }
+      cDepth++;
+    } else if (ch === "]") {
+      cDepth--;
+      if (bDepth === 0 && cDepth === 0 && itemKind === "arr" && itemStart >= 0) {
+        const block = body.slice(itemStart, i + 1);
+        itemStart = -1;
+        itemKind = "";
+        const strMatches = [...block.matchAll(/(["'])((?:\\.|(?!\1).)*)\1/g)];
+        if (strMatches.length) {
+          const id = decodeJsQuotedLiteral(strMatches[0][1], strMatches[0][2]).trim();
+          const name = strMatches[1] ? decodeJsQuotedLiteral(strMatches[1][1], strMatches[1][2]).trim() : id;
+          if (id) results.push({ id, name: name || id });
+        }
+      }
+    }
+  }
+  return results;
+}
+
+/** 从用户本机 DSH_HOME 只读扫描当前默认配置与可用模型列表（绝不触碰任何令牌或密钥字段）。 */
+function readDshHarnessModels() {
+  const dshHome = detectDshHome();
+  if (!dshHome) {
+    return { dshHome: null, currentModel: null, currentEffort: null, models: [] };
+  }
+
+  const headlessDefault = readCordisDefaultModel(join(dshHome, "profiles", "headless", "cordis.patch.yml"));
+  const desktopDefault = readCordisDefaultModel(join(dshHome, "profiles", "desktop", "cordis.patch.yml"));
+
+  // 仅读取已启用账号的 provider 名称和 disabledModels 列表，不读取 credentials / token
+  const enabledProviders = [];
+  const disabledByProvider = new Map();
+  const statePath = join(dshHome, "channel-pack", "state.json");
+  if (existsSync(statePath)) {
+    try {
+      const state = JSON.parse(readFileSync(statePath, "utf8"));
+      if (Array.isArray(state?.accounts)) {
+        for (const acc of state.accounts) {
+          if (acc && acc.enabled !== false && typeof acc.provider === "string") {
+            const pv = acc.provider.trim().toLowerCase();
+            if (pv && !enabledProviders.includes(pv)) enabledProviders.push(pv);
+          }
+        }
+      }
+      if (state?.disabledModels && typeof state.disabledModels === "object") {
+        for (const [k, v] of Object.entries(state.disabledModels)) {
+          if (Array.isArray(v)) {
+            disabledByProvider.set(k.toLowerCase(), new Set(v.map((x) => String(x || "").trim())));
+          }
+        }
+      }
+    } catch {
+      /* ignore state parse errors */
+    }
+  }
+
+  const packCandidates = [
+    join(dshHome, "profiles", "headless", "node_modules", "dsh-our-free-model", "vendor", "channel-pack", "pack.js"),
+    join(dshHome, "profiles", "desktop", "node_modules", "dsh-our-free-model", "vendor", "channel-pack", "pack.js"),
+  ];
+  const packFile = packCandidates.find((p) => existsSync(p)) || null;
+  const packModels = [];
+  if (packFile && enabledProviders.length) {
+    try {
+      const packSource = readFileSync(packFile, "utf8");
+      for (const pv of enabledProviders) {
+        const varName = DSH_PROVIDER_ARRAYS[pv];
+        if (!varName) continue;
+        const disabledSet = disabledByProvider.get(pv) || new Set();
+        const rows = extractPackModels(packSource, varName);
+        for (const row of rows) {
+          if (disabledSet.has(row.id)) continue;
+          packModels.push({
+            value: `${pv}/${row.id}`,
+            name: `[${pv}] ${row.name}`,
+          });
+        }
+      }
+    } catch {
+      /* ignore pack parse errors */
+    }
+  }
+
+  const catalogModels = [];
+  const catalogPath = join(dshHome, "our-free-model", "catalog.json");
+  if (existsSync(catalogPath)) {
+    try {
+      const cat = JSON.parse(readFileSync(catalogPath, "utf8"));
+      const entries = Array.isArray(cat?.entries) ? cat.entries : [];
+      for (const entry of entries) {
+        const id = typeof entry === "string" ? entry.trim() : typeof entry?.id === "string" ? entry.id.trim() : "";
+        if (id) {
+          catalogModels.push({ value: `our-free-model/${id}`, name: `[our-free-model] ${id}` });
+        }
+      }
+    } catch {
+      /* ignore catalog parse errors */
+    }
+  }
+
+  const defaultsTop = [];
+  if (headlessDefault) {
+    defaultsTop.push({
+      value: headlessDefault.value,
+      name: `[${headlessDefault.provider || "dsh"}] ${headlessDefault.model}（headless 默认）`,
+    });
+  }
+  if (desktopDefault) {
+    defaultsTop.push({
+      value: desktopDefault.value,
+      name: `[${desktopDefault.provider || "dsh"}] ${desktopDefault.model}（桌面默认）`,
+    });
+  }
+
+  return {
+    dshHome,
+    currentModel: headlessDefault?.value || desktopDefault?.value || null,
+    currentEffort: headlessDefault?.effort || desktopDefault?.effort || null,
+    models: dedupeModelOptions([...defaultsTop, ...packModels, ...catalogModels]),
+  };
+}
+
+export async function probeCliModels({ preset = "agy", command, cwd, force = false, proxyMode = "inherit", proxyUrl = "" } = {}) {
+  const p = String(preset || "agy").trim().toLowerCase();
+
+  if (p === "dsh") {
+    const info = readDshHarnessModels();
+    const efforts = [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ];
+    return {
+      ok: true,
+      preset: "dsh",
+      supported: true,
+      supportsEffort: true,
+      dshHome: info.dshHome,
+      currentModel: info.currentModel,
+      currentEffort: info.currentEffort,
+      models: info.models,
+      efforts,
+      note: info.dshHome
+        ? `已从 ${info.dshHome} 读取到 ${info.models.length} 个 DSH 可用模型；选定后将为该 Bot 生成 --patch 覆盖脚本，留空则沿用 profiles/headless 默认模型，也支持手填 provider/model。`
+        : "未检测到本机 DSH_HOME 目录，可留空沿用默认配置或手填 provider/model。",
+    };
+  }
+
+  if (p === "claude") {
+    const currentModel = readClaudeLocalModel();
+    const models = dedupeModelOptions([
+      ...(currentModel ? [{ value: currentModel, name: `${currentModel}（本机默认）` }] : []),
+      { value: "claude-opus-4-6", name: "Claude Opus 4.6" },
+      { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+      { value: "opus", name: "Opus 别名 (opus)" },
+      { value: "sonnet", name: "Sonnet 别名 (sonnet)" },
+      { value: "haiku", name: "Haiku 别名 (haiku)" },
+    ]);
+    return {
+      ok: true,
+      preset: "claude",
+      supported: true,
+      supportsEffort: true,
+      currentModel,
+      models,
+      efforts: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "max", name: "Max" },
+      ],
+      note: "留空则沿用 ~/.claude/settings.json 默认配置；也可手填任意 Claude 模型 ID。",
+    };
+  }
+
+  if (p === "codex") {
+    const { model: currentModel, effort: currentEffort } = readCodexLocalDefaults();
+    const models = dedupeModelOptions([
+      ...(currentModel ? [{ value: currentModel, name: `${currentModel}（本机默认）` }] : []),
+      { value: "gpt-5.4", name: "GPT-5.4" },
+      { value: "gpt-5.3-codex", name: "GPT-5.3 Codex" },
+      { value: "gpt-5.2-codex", name: "GPT-5.2 Codex" },
+      { value: "o3", name: "o3" },
+      { value: "o4-mini", name: "o4-mini" },
+    ]);
+    return {
+      ok: true,
+      preset: "codex",
+      supported: true,
+      supportsEffort: true,
+      currentModel,
+      currentEffort,
+      models,
+      efforts: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra High" },
+      ],
+      note: "留空则沿用 ~/.codex/config.toml 默认配置；也可手填任意 Codex 模型 ID。",
+    };
+  }
+
+  if (p === "command") {
+    return {
+      ok: true,
+      preset: "command",
+      supported: true,
+      supportsEffort: true,
+      models: [],
+      efforts: [],
+      note: "自定义命令仅在命令行包含 {model} / {effort} 占位符时生效，可按需手动输入。",
+    };
+  }
+
+  // ACP 类预设（agy / gemini / opencode）
+  const cmd =
+    Array.isArray(command) && command.length
+      ? command
+      : ACP_DEFAULT_COMMANDS[p] || ["agy", "acp"];
+  const acpRes = await probeAcpModels(cmd, { cwd, force, proxyMode, proxyUrl });
+  if (!acpRes.ok) {
+    return {
+      ok: false,
+      preset: p,
+      supported: true,
+      supportsEffort: true,
+      models: [],
+      efforts: [],
+      error: acpRes.error,
+      note: `未能从 ${cmd.join(" ")} 拉取模型列表（${acpRes.error}），可留空使用默认配置或手动填写。`,
+    };
+  }
+  const hasModels = Array.isArray(acpRes.models) && acpRes.models.length > 0;
+  return {
+    ...acpRes,
+    preset: p,
+    supported: true,
+    supportsEffort: true,
+    note: hasModels
+      ? `已从 ${cmd.join(" ")} 探测到 ${acpRes.models.length} 个模型${acpRes.tier ? `（${acpRes.tier}）` : ""}。`
+      : `该 ACP CLI (${cmd.join(" ")}) 未上报可选模型列表，可留空使用其默认配置或手动输入。`,
+  };
 }
 
 function buildAgyAgent(name, worker, model, effort, maxActive) {

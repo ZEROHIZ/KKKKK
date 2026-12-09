@@ -12,6 +12,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   unlinkSync,
@@ -31,6 +32,7 @@ export const LOG_FILE = join(HOME, "logs", "up.log");
 export const DECISIONS_FILE = join(HOME, "decisions.md");
 export const SECRETS_FILE = join(HOME, "secrets.env");
 export const HUB_DB_FILE = join(HOME, "hub.db");
+export const MEETINGS_DIR = join(HOME, "meetings");
 export const DEFAULT_ASK_FIRST = [
   "删数据",
   "停服",
@@ -119,6 +121,7 @@ export function updateWorkerCapacity(capacity) {
   }
   cfg.worker.capacity = num;
   saveConfigAtomic(cfg);
+  markHubRestartRequired("全局并发数 (worker.capacity)");
   return { ok: true, capacity: num, message: "全局并发数已保存，重启中台后生效" };
 }
 
@@ -261,6 +264,46 @@ function readPidFile() {
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
 
+const restartTracker = {
+  reasons: [],
+  since: null,
+  recordedHubPid: null,
+};
+
+export function markHubRestartRequired(reason) {
+  const pid = readPidFile();
+  if (!pid || !isPidAlive(pid)) return;
+  if (restartTracker.recordedHubPid && restartTracker.recordedHubPid !== pid) {
+    restartTracker.reasons = [];
+    restartTracker.since = null;
+  }
+  restartTracker.recordedHubPid = pid;
+  if (!restartTracker.since) restartTracker.since = new Date().toISOString();
+  if (reason && !restartTracker.reasons.includes(reason)) {
+    restartTracker.reasons.push(reason);
+  }
+}
+
+export function clearHubRestartRequired() {
+  restartTracker.reasons = [];
+  restartTracker.since = null;
+  restartTracker.recordedHubPid = null;
+}
+
+export function getRestartRequiredStatus() {
+  if (!restartTracker.reasons.length) return { needed: false, reasons: [] };
+  const pid = readPidFile();
+  if (!pid || !isPidAlive(pid) || (restartTracker.recordedHubPid && pid !== restartTracker.recordedHubPid)) {
+    clearHubRestartRequired();
+    return { needed: false, reasons: [] };
+  }
+  return {
+    needed: true,
+    reasons: [...restartTracker.reasons],
+    since: restartTracker.since,
+  };
+}
+
 export async function startHub() {
   const cfg = loadConfig();
   if (!cfg) return { ok: false, error: `找不到配置文件：${CONFIG_FILE}` };
@@ -290,7 +333,10 @@ export async function startHub() {
   while (Date.now() < deadline) {
     await sleep(300);
     const check = await hubFetch("/healthz");
-    if (check.ok) return { ok: true, started: true, url: cfg.url };
+    if (check.ok) {
+      clearHubRestartRequired();
+      return { ok: true, started: true, url: cfg.url };
+    }
   }
   return { ok: false, error: "中台进程已拉起，但 8 秒内未响应 /healthz，请查看日志排查端口或配置问题" };
 }
@@ -326,9 +372,10 @@ export async function stopHub() {
         try {
           unlinkSync(PID_FILE);
         } catch {
-          /* ignore */
+          /* ignore cleanup */
         }
       }
+      clearHubRestartRequired();
       return { ok: true, stopped: true };
     }
     await sleep(250);
@@ -340,7 +387,9 @@ export async function restartHub() {
   const stopRes = await stopHub();
   if (!stopRes.ok) return stopRes;
   await sleep(300);
-  return await startHub();
+  const startRes = await startHub();
+  if (startRes.ok) clearHubRestartRequired();
+  return startRes;
 }
 
 export function readLogs(maxLines = 200) {
@@ -436,6 +485,8 @@ export async function setupFeishu({ openId, setDefault = true, autoRestart = tru
       if (!r.ok) return { ok: false, error: `飞书配置已保存，但重启中台失败：${r.error}` };
       restarted = true;
     }
+  } else {
+    markHubRestartRequired("飞书通道绑定");
   }
   return {
     ok: true,
@@ -477,6 +528,8 @@ export async function removeFeishu({ autoRestart = true } = {}) {
       const r = await restartHub();
       if (r.ok) restarted = true;
     }
+  } else {
+    markHubRestartRequired("飞书通道移除");
   }
   return { ok: true, restarted, message: "已移除飞书通道配置" };
 }
@@ -1040,6 +1093,7 @@ export function saveWebhookSecret(sourceId, secret) {
   if (!replaced) nextLines.push(`${envKey}=${cleanSecret}`);
 
   writeTextAtomic(SECRETS_FILE, `${nextLines.join("\n")}\n`);
+  markHubRestartRequired(`Webhook 密钥 (${envKey})`);
   return {
     ok: true,
     sourceId: cleanId,
@@ -1112,13 +1166,16 @@ export async function dispatchBotTask({ mode = "bot", botId, leaderId, cwd, titl
   let updated = false;
 
   if (mode === "canvas-team" || mode === "team") {
+    const parseLeaderName = (name) => {
+      const m = /^canvas:leader:([a-z0-9-]+)(?::s\d+)?$/.exec(String(name || ""));
+      return m ? m[1] : "";
+    };
     let targetLeader = String(leaderId || botId || "").trim();
     if (!targetLeader) {
-      const firstLeader = rules.rules.find((r) => typeof r.name === "string" && r.name.startsWith("canvas:leader:"));
-      if (firstLeader) targetLeader = firstLeader.name.slice("canvas:leader:".length);
+      const firstLeader = rules.rules.find((r) => parseLeaderName(r?.name));
+      if (firstLeader) targetLeader = parseLeaderName(firstLeader.name);
     }
-    const leaderRuleName = `canvas:leader:${targetLeader}`;
-    const leaderRule = rules.rules.find((r) => r.name === leaderRuleName);
+    const leaderRule = rules.rules.find((r) => parseLeaderName(r?.name) === targetLeader);
     if (!leaderRule) {
       return {
         ok: false,
@@ -1181,6 +1238,98 @@ export async function dispatchBotTask({ mode = "bot", botId, leaderId, cwd, titl
       "source",
     );
   }
+  return { ok: res.ok, status: res.status, data: res.data, eventType, error: res.data?.error };
+}
+
+/* ==================== 只读小组会议室记录与触发 ==================== */
+
+export function listMeetings(limit = 30) {
+  if (!existsSync(MEETINGS_DIR)) return [];
+  const files = readdirSync(MEETINGS_DIR).filter((f) => f.endsWith(".json"));
+  const items = [];
+  for (const file of files) {
+    try {
+      const raw = JSON.parse(readFileSync(join(MEETINGS_DIR, file), "utf8"));
+      items.push({
+        id: raw.id,
+        groupId: raw.groupId,
+        groupName: raw.groupName,
+        leaderId: raw.leaderId,
+        leaderName: raw.leaderName,
+        visibilityMode: raw.visibilityMode,
+        maxRounds: raw.maxRounds,
+        roundsCount: Array.isArray(raw.rounds) ? raw.rounds.length : 0,
+        topic: raw.topic,
+        status: raw.status,
+        startedAt: raw.startedAt,
+        endedAt: raw.endedAt,
+        finalConclusion: raw.finalConclusion || "",
+        reportToMainLeader: Boolean(raw.reportToMainLeader),
+        reportTarget: raw.reportTarget || null,
+        members: Array.isArray(raw.members) ? raw.members : [],
+      });
+    } catch {
+      /* ignore corrupt file */
+    }
+  }
+  items.sort((a, b) => String(b.startedAt || "").localeCompare(String(a.startedAt || "")));
+  return items.slice(0, Math.max(1, Math.min(limit, 100)));
+}
+
+export function getMeeting(id) {
+  const cleanId = String(id || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,80}$/.test(cleanId)) {
+    return { ok: false, status: 400, error: "会议编号格式不正确" };
+  }
+  const file = join(MEETINGS_DIR, `${cleanId}.json`);
+  if (!existsSync(file)) {
+    return { ok: false, status: 404, error: "找不到这场会议记录" };
+  }
+  try {
+    return { ok: true, meeting: JSON.parse(readFileSync(file, "utf8")) };
+  } catch (err) {
+    return { ok: false, status: 500, error: `读取会议记录失败：${err.message}` };
+  }
+}
+
+export async function startGroupMeeting({ groupId, topic, detail, subject } = {}) {
+  const cleanGroup = String(groupId || "").trim();
+  const cleanTopic = String(topic || "").trim();
+  if (!cleanGroup) return { ok: false, status: 400, error: "请选择要开会的小组" };
+  if (!cleanTopic) return { ok: false, status: 400, error: "请填写会议议题" };
+
+  const probe = await hubFetch("/healthz");
+  if (!probe.ok) {
+    return { ok: false, status: 503, error: "中台当前未运行，请先启动中台" };
+  }
+
+  const rules = loadRulesObj();
+  const meetingRule = (rules.rules || []).find((r) => {
+    if (r?.when?.source !== "local") return false;
+    const t = Array.isArray(r.when?.types) ? r.when.types[0] : "";
+    if (typeof t !== "string" || !t.startsWith("meeting.")) return false;
+    const cmd = rules.agents?.[r.to]?.command;
+    return Array.isArray(cmd) && cmd.length >= 2 && cmd[cmd.length - 2] === "--group" && cmd[cmd.length - 1] === cleanGroup;
+  });
+
+  if (!meetingRule) {
+    return {
+      ok: false,
+      status: 400,
+      error: "该小组尚未编译到中台（请先开启「组内互相沟通」并确保小组内有 ≥2 个成员，然后点击「校验并应用到中台」）",
+    };
+  }
+
+  const eventType = meetingRule.when.types[0];
+  const cleanSubject = sanitizeSubject(subject || `meeting-${cleanGroup}-${Date.now()}`);
+  const payload = {
+    id: `mtg-ev-${Date.now()}`,
+    type: eventType,
+    subject: cleanSubject,
+    summary: cleanTopic.slice(0, 180),
+    detail: String(detail || "").trim().slice(0, 3800),
+  };
+  const res = await hubFetch("/v1/events", { method: "POST", body: JSON.stringify(payload) }, "source");
   return { ok: res.ok, status: res.status, data: res.data, eventType, error: res.data?.error };
 }
 
