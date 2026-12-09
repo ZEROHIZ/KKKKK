@@ -26,10 +26,34 @@ import { HOME } from "./hub.mjs";
 
 export const BOT_ENV_RUNNER_PATH = join(dirname(fileURLToPath(import.meta.url)), "bot-env-runner.mjs");
 
-export const DSH_DESKTOP_EXE = "D:\\DSH1\\DSH Desktop\\DSH Desktop.exe";
-export const DSH_DESKTOP_ASAR = "D:\\DSH1\\DSH Desktop\\resources\\app.asar";
-export const DSH_DESKTOP_BIN_JS =
-  "D:\\DSH1\\DSH Desktop\\resources\\app.asar\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js";
+export const DEFAULT_DSH_DESKTOP_EXE = "D:\\DSH1\\DSH Desktop\\DSH Desktop.exe";
+
+export function resolveDshDesktopPaths() {
+  const candidates = [
+    process.env.DSH_DESKTOP_EXE,
+    DEFAULT_DSH_DESKTOP_EXE,
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Programs", "dsh-desktop", "DSH Desktop.exe") : "",
+    process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Programs", "DSH Desktop", "DSH Desktop.exe") : "",
+    "C:\\Program Files\\DSH Desktop\\DSH Desktop.exe",
+    "C:\\Program Files (x86)\\DSH Desktop\\DSH Desktop.exe",
+    "D:\\DSH Desktop\\DSH Desktop.exe",
+  ].filter(Boolean);
+
+  let chosenExe = candidates.find((p) => existsSync(p)) || DEFAULT_DSH_DESKTOP_EXE;
+  const installDir = dirname(chosenExe);
+  const asarPath = join(installDir, "resources", "app.asar");
+  const binJsPath = join(asarPath, "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js");
+  return {
+    exePath: chosenExe,
+    asarPath,
+    binJsPath,
+  };
+}
+
+const INITIAL_DSH_PATHS = resolveDshDesktopPaths();
+export const DSH_DESKTOP_EXE = INITIAL_DSH_PATHS.exePath;
+export const DSH_DESKTOP_ASAR = INITIAL_DSH_PATHS.asarPath;
+export const DSH_DESKTOP_BIN_JS = INITIAL_DSH_PATHS.binJsPath;
 export const DSH_WRAPPER_PATH = join(HOME, "bin", "dsh.ps1");
 
 const POWERSHELL = join(
@@ -139,15 +163,16 @@ export function detectDshHome() {
 }
 
 export function detectDshDesktop() {
-  const exeExists = existsSync(DSH_DESKTOP_EXE);
-  const asarExists = existsSync(DSH_DESKTOP_ASAR);
+  const { exePath, asarPath, binJsPath } = resolveDshDesktopPaths();
+  const exeExists = existsSync(exePath);
+  const asarExists = existsSync(asarPath);
   const wrapperExists = existsSync(DSH_WRAPPER_PATH);
   const dshHome = detectDshHome();
   return {
     detected: exeExists && asarExists,
-    exePath: DSH_DESKTOP_EXE,
-    asarPath: DSH_DESKTOP_ASAR,
-    binJsPath: DSH_DESKTOP_BIN_JS,
+    exePath,
+    asarPath,
+    binJsPath,
     wrapperPath: DSH_WRAPPER_PATH,
     wrapperExists,
     dshHome,
@@ -232,7 +257,7 @@ export function createDshWrapper() {
   if (!dshDesktop.detected) {
     return {
       ok: false,
-      error: `未在本机检测到 DSH Desktop（期望存在：${DSH_DESKTOP_EXE} 与 resources\\app.asar）`,
+      error: `未在本机检测到 DSH Desktop（已扫描常用安装目录及 DSH_DESKTOP_EXE，期望存在 DSH Desktop.exe 与 resources\\app.asar）`,
       dshDesktop,
     };
   }
@@ -241,7 +266,7 @@ export function createDshWrapper() {
   const scriptLines = [
     "$env:ELECTRON_RUN_AS_NODE = '1'",
     ...(dshHome ? [`if (-not $env:DSH_HOME) { $env:DSH_HOME = '${psEscape(dshHome)}' }`] : []),
-    `& '${psEscape(DSH_DESKTOP_EXE)}' '${psEscape(DSH_DESKTOP_BIN_JS)}' @args`,
+    `& '${psEscape(dshDesktop.exePath)}' '${psEscape(dshDesktop.binJsPath)}' @args`,
     "exit $LASTEXITCODE",
     "",
   ];
@@ -568,13 +593,14 @@ export function ensureDshBotWrapper({ botId, model, effort, plugins, proxyMode, 
     }
   }
 
+  const dshDesktopPaths = resolveDshDesktopPaths();
   const baseProg = String(baseProgram || "").trim();
   const usesDesktop =
     !baseProg ||
     resolve(baseProg).toLowerCase() === resolve(DSH_WRAPPER_PATH).toLowerCase() ||
     /[/\\]dsh-bot-[^/\\]+\.ps1$/i.test(baseProg);
   const invokeTarget = usesDesktop
-    ? `& '${psEscape(DSH_DESKTOP_EXE)}' '${psEscape(DSH_DESKTOP_BIN_JS)}'`
+    ? `& '${psEscape(dshDesktopPaths.exePath)}' '${psEscape(dshDesktopPaths.binJsPath)}'`
     : `& '${psEscape(baseProg)}'`;
 
   const patchArgsExpr = hasModelPatch ? " '--patch' $patch" : "";
